@@ -1,123 +1,426 @@
 name: Build & Release IPA
 
+# 发布规则：
+# - push main：只构建 + 单元测试 + 打包 artifact + 模拟器截图 artifact，不发 Release。
+# - push tag v*：构建通过后创建 Release；已有 Release 且 IPA 资产已存在时失败，绝不覆盖。
+# - workflow_dispatch：默认不发 Release；只有手动勾选 release=true 且运行 ref 是 v* tag 时才发，
+#   勾选了 release=true 但 ref 不是 tag 时直接失败并说明原因。
 on:
-  workflow_dispatch:
   push:
     branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release:
+        description: '是否发布 Release（仅当运行 ref 为 v* tag 时有效）'
+        required: false
+        default: false
+        type: boolean
 
+# 默认只读；只有 release job 单独提升为 contents: write。
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   build:
+    name: Build, test & package
     runs-on: macos-26
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.pkg.outputs.version }}
+      ipa_name: ${{ steps.pkg.outputs.ipa_name }}
+      sha_name: ${{ steps.pkg.outputs.sha_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extract source archive if present
+      - name: Validate manual release request
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_INPUT: ${{ inputs.release }}
         run: |
-          if [ -f litedouyin-src.zip ]; then
-            unzip -o litedouyin-src.zip
-            rm litedouyin-src.zip
-            git checkout -- .github/workflows/build-ipa.yml
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add -A
-            if ! git diff --cached --quiet; then
-              git commit -m "Extract LiteDouyin v1.0.0 source"
-              git push
-            fi
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$RELEASE_INPUT" = "true" ]; then
+            case "$GITHUB_REF" in
+              refs/tags/v*)
+                echo "手动发布已确认，运行 ref 是 tag：$GITHUB_REF"
+                ;;
+              *)
+                echo "::error::手动发布（release=true）要求运行 ref 是 v* tag，当前 ref 是 $GITHUB_REF。请在 Run workflow 时把 ref 选为已存在的 vX.Y.Z tag，或先推送 tag 触发发布；普通分支运行只会构建并上传 artifact，不会发 Release。"
+                exit 1
+                ;;
+            esac
+          else
+            echo "本次运行不发布 Release（event=$EVENT_NAME, ref=$GITHUB_REF），仅构建、测试并上传 artifact。"
           fi
 
-      - name: Select newest Xcode 26
+      - name: Select Xcode 26
         run: |
-          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
-          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          set -euo pipefail
+          XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$XCODE" ]; then
+            sudo xcode-select -s "$XCODE/Contents/Developer"
+          fi
           xcodebuild -version
+          XCODE_MAJOR="$(xcodebuild -version | head -n 1 | sed -E 's/^Xcode[[:space:]]+([0-9]+).*/\1/')"
+          if [ "$XCODE_MAJOR" != "26" ]; then
+            echo "::error::需要 Xcode 26，当前 xcodebuild 主版本为 ${XCODE_MAJOR:-未知}。请检查 runner 镜像上的 Xcode 安装。"
+            exit 1
+          fi
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Generate app icon & preview (original, programmatic)
         run: |
+          set -euo pipefail
           python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
           python3 make_icon.py
+          ls -lh Sources/Assets.xcassets/AppIcon.appiconset/icon-1024.png docs/preview.png
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          brew install xcodegen
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          set -euo pipefail
+          xcodegen generate
+
+      - name: Resolve simulator UDID
+        id: sim
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          raw = subprocess.check_output(
+              ["xcrun", "simctl", "list", "devices", "available", "--json"],
+              text=True,
+          )
+          devices_by_runtime = json.loads(raw).get("devices", {})
+          chosen = None
+          for runtime in sorted(devices_by_runtime.keys(), reverse=True):
+              for device in devices_by_runtime[runtime]:
+                  if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
+                      chosen = device
+                      break
+              if chosen:
+                  break
+          if not chosen:
+              print("::error::没有找到可用的 iPhone 模拟器，无法运行单元测试与截图。")
+              sys.exit(1)
+          print(f"Simulator: {chosen['name']} ({chosen['udid']})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"udid={chosen['udid']}\n")
+              fh.write(f"name={chosen['name']}\n")
+          PY
 
       - name: Run unit tests (simulator)
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
         run: |
-          UDID=$(xcrun simctl list devices available -j | python3 -c "import sys,json; d=json.load(sys.stdin); print(next(dev['udid'] for rt,devs in d['devices'].items() if 'iOS' in rt for dev in devs if dev['name'].startswith('iPhone') and dev['isAvailable']))")
-          echo "Simulator UDID: $UDID"
           set -o pipefail
+          mkdir -p build/logs
+          set +e
           xcodebuild test \
             -project LiteDouyin.xcodeproj \
             -scheme LiteDouyin \
-            -destination "platform=iOS Simulator,id=$UDID" \
-            CODE_SIGNING_ALLOWED=NO 2>&1 | tee test.log || {
-              grep -E "error:|XCTAssert|failed" test.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done
-              exit 65
-            }
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/logs/test.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          grep -E 'error:' build/logs/test.log | head -n 50 | while IFS= read -r line; do echo "::error::$line"; done || true
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::单元测试失败（xcodebuild exit $STATUS），详见上方日志与 build/logs/test.log。"
+            exit "$STATUS"
+          fi
 
       - name: Build (unsigned, generic iOS device)
         run: |
+          set -o pipefail
+          mkdir -p build/logs
+          set +e
           xcodebuild build \
             -project LiteDouyin.xcodeproj \
             -scheme LiteDouyin \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/logs/build.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          grep -E 'error:' build/logs/build.log | head -n 50 | while IFS= read -r line; do echo "::error::$line"; done || true
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::iphoneos 未签名构建失败（xcodebuild exit $STATUS），详见上方日志与 build/logs/build.log。"
+            exit "$STATUS"
+          fi
 
       - name: Package unsigned IPA
         id: pkg
         run: |
-          VERSION=$(grep -m1 'MARKETING_VERSION:' project.yml | sed -E 's/.*MARKETING_VERSION:[[:space:]]*//; s/"//g')
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
+          set -euo pipefail
+          VERSION="$(grep -m1 'MARKETING_VERSION:' project.yml | sed -E 's/.*MARKETING_VERSION:[[:space:]]*//; s/"//g; s/[[:space:]]//g')"
+          if [ -z "$VERSION" ]; then
+            echo "::error::无法从 project.yml 读取 MARKETING_VERSION。"
+            exit 1
+          fi
+          APP_PATH="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "::error::未找到 Release-iphoneos 构建产物 .app，无法打包 IPA。"
+            exit 1
+          fi
+          echo "Version: $VERSION"
           echo "App: $APP_PATH"
           ls -la "$APP_PATH"
           rm -rf build/Payload
           mkdir -p build/Payload
           ditto "$APP_PATH" build/Payload/LiteDouyin.app
-          IPA="LiteDouyin-v${VERSION}-unsigned.ipa"
-          (cd build && zip -qr "$IPA" Payload)
-          ls -lh "build/$IPA"
-          shasum -a 256 "build/$IPA" | tee "build/$IPA.sha256"
-          unzip -l "build/$IPA" | head -20
+          IPA_NAME="LiteDouyin-v${VERSION}-unsigned.ipa"
+          SHA_NAME="${IPA_NAME}.sha256"
+          (cd build && zip -qr "$IPA_NAME" Payload)
+          (cd build && shasum -a 256 "$IPA_NAME" > "$SHA_NAME")
+          ls -lh "build/$IPA_NAME" "build/$SHA_NAME"
+          cat "build/$SHA_NAME"
+          {
+            echo "version=$VERSION"
+            echo "ipa_name=$IPA_NAME"
+            echo "sha_name=$SHA_NAME"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate IPA structure
+        env:
+          IPA_NAME: ${{ steps.pkg.outputs.ipa_name }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import sys
+          import zipfile
+
+          ipa_path = os.path.join("build", os.environ["IPA_NAME"])
+          version = os.environ["VERSION"]
+          ref = os.environ.get("GITHUB_REF", "")
+          errors = []
+
+          def fail(message):
+              errors.append(message)
+              print(f"::error::{message}")
+
+          if not os.path.isfile(ipa_path):
+              fail(f"IPA 文件不存在：{ipa_path}")
+              sys.exit(1)
+
+          with zipfile.ZipFile(ipa_path) as archive:
+              names = archive.namelist()
+              app_prefix = "Payload/LiteDouyin.app/"
+              if not any(name.startswith(app_prefix) for name in names):
+                  fail("IPA 内缺少 Payload/LiteDouyin.app，包结构不正确。")
+              info_name = app_prefix + "Info.plist"
+              if info_name not in names:
+                  fail("IPA 内缺少 Payload/LiteDouyin.app/Info.plist。")
+                  sys.exit(1)
+              info = plistlib.loads(archive.read(info_name))
+
+              bundle_id = info.get("CFBundleIdentifier", "")
+              if bundle_id != "com.litedouyin.app":
+                  fail(f"Info.plist Bundle ID 应为 com.litedouyin.app，实际为 {bundle_id or '（空）'}。")
+
+              bundle_version = str(info.get("CFBundleShortVersionString", ""))
+              if bundle_version != version:
+                  fail(f"Info.plist 版本 {bundle_version or '（空）'} 与 project.yml MARKETING_VERSION {version} 不一致。")
+
+              if ref.startswith("refs/tags/"):
+                  tag = ref.removeprefix("refs/tags/")
+                  if tag != f"v{version}":
+                      fail(f"tag {tag} 与 MARKETING_VERSION {version} 不一致，应为 v{version}；拒绝发布版本错位的 Release。")
+
+              icon_pngs = [
+                  name for name in names
+                  if name.startswith(app_prefix)
+                  and os.path.basename(name).startswith("AppIcon")
+                  and name.endswith(".png")
+              ]
+              has_assets_car = (app_prefix + "Assets.car") in names
+              has_icon_declaration = bool(info.get("CFBundleIcons") or info.get("CFBundleIconName"))
+              if not icon_pngs and not (has_assets_car and has_icon_declaration):
+                  fail("IPA 内未找到 App 图标文件（AppIcon*.png，或 Assets.car + Info.plist 图标声明）。")
+
+              for key in (
+                  "NSPhotoLibraryUsageDescription",
+                  "NSMicrophoneUsageDescription",
+                  "NSSpeechRecognitionUsageDescription",
+              ):
+                  value = info.get(key)
+                  if not isinstance(value, str) or not value.strip():
+                      fail(f"Info.plist 缺少权限说明键 {key}（或为空），安装时可能被系统拒绝。")
+
+          if errors:
+              print(f"::error::IPA 结构校验失败，共 {len(errors)} 项问题。")
+              sys.exit(1)
+          print(
+              f"IPA 结构校验通过：{ipa_path}，Bundle ID=com.litedouyin.app，"
+              f"版本={version}，权限键齐全，图标文件存在。"
+          )
+          PY
+
+      # 截图只作视觉核对：失败不阻塞构建与发布（continue-on-error）。
+      # 未确认 App 支持指定初始 Tab 的启动参数，因此只截首页，避免把首页误标成 Agent 页。
+      - name: Simulator screenshot (home)
+        id: shots
+        continue-on-error: true
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+        run: |
+          set -o pipefail
+          mkdir -p build/logs build/screenshots
+          set +e
+          xcodebuild build \
+            -project LiteDouyin.xcodeproj \
+            -scheme LiteDouyin \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath build/SimDerivedData \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee build/logs/sim-build.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          grep -E 'error:' build/logs/sim-build.log | head -n 50 | while IFS= read -r line; do echo "::error::$line"; done || true
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::warning::模拟器构建失败（xcodebuild exit $STATUS），跳过截图；不阻塞 IPA 与 Release。"
+            exit "$STATUS"
+          fi
+          APP_PATH="$(find build/SimDerivedData/Build/Products -maxdepth 2 -name 'LiteDouyin.app' | head -n 1)"
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "::warning::未找到模拟器 .app 产物，跳过截图；不阻塞 IPA 与 Release。"
+            exit 1
+          fi
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b || true
+          xcrun simctl install "$SIM_UDID" "$APP_PATH"
+          xcrun simctl launch "$SIM_UDID" com.litedouyin.app
+          sleep 5
+          xcrun simctl io "$SIM_UDID" screenshot build/screenshots/home.png
+          ls -lh build/screenshots/
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: litedouyin-unsigned-ipa
+          name: litedouyin-ipa-v${{ steps.pkg.outputs.version }}
           path: |
-            build/LiteDouyin-v*-unsigned.ipa
-            build/LiteDouyin-v*-unsigned.ipa.sha256
+            build/${{ steps.pkg.outputs.ipa_name }}
+            build/${{ steps.pkg.outputs.sha_name }}
             docs/preview.png
+            build/logs/*.log
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Create or update GitHub Release
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: litedouyin-screenshots-v${{ steps.pkg.outputs.version }}
+          path: build/screenshots/*.png
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release (tag only)
+    needs: build
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.release))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout (for INSTALL.md)
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: litedouyin-*-v${{ needs.build.outputs.version }}
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create Release or upload missing assets (never overwrite IPA)
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          IPA_NAME: ${{ needs.build.outputs.ipa_name }}
+          SHA_NAME: ${{ needs.build.outputs.sha_name }}
         run: |
-          VERSION="${{ steps.pkg.outputs.version }}"
-          TAG="v${VERSION}"
-          IPA="build/LiteDouyin-v${VERSION}-unsigned.ipa"
+          set -euo pipefail
+          if [ "$TAG" != "v${VERSION}" ]; then
+            echo "::error::tag $TAG 与 MARKETING_VERSION $VERSION 不一致，应为 v${VERSION}；拒绝发布。"
+            exit 1
+          fi
+          IPA_PATH="release-assets/$IPA_NAME"
+          SHA_PATH="release-assets/$SHA_NAME"
+          for required in "$IPA_PATH" "$SHA_PATH" "INSTALL.md"; do
+            if [ ! -f "$required" ]; then
+              echo "::error::发布所需文件缺失：$required"
+              exit 1
+            fi
+          done
+          ASSETS=("$IPA_PATH" "$SHA_PATH" "INSTALL.md")
+          shopt -s nullglob
+          for image in release-assets/*.png; do
+            ASSETS+=("$image")
+          done
+          shopt -u nullglob
+          echo "待发布资产："
+          printf '  %s\n' "${ASSETS[@]}"
           {
-            echo "轻抖 LiteDouyin ${TAG}（未签名 IPA，需用全能签等工具个人签名后安装）"
+            echo "轻抖 LiteDouyin ${TAG}（未签名 IPA，需用全能签等工具个人签名后安装；未经 Apple 官方签名）"
             echo ""
-            echo "安装说明见附件 INSTALL.md；功能与官方接口能力边界见仓库 README 与 docs/CAPABILITY_MATRIX.md。"
+            echo "安装说明见附件 INSTALL.md；功能与官方接口能力边界见仓库 README、docs/CAPABILITY_MATRIX.md 与 docs/SECURITY.md。"
+            echo "附件 home.png（如有）为 CI 模拟器首页截图；preview.png 为程序化设计预览，不是真机截图。"
             echo ""
-            echo "SHA256:"
-            cat "${IPA}.sha256"
-          } > build/release-notes.md
+            echo "SHA256（${SHA_NAME}）："
+            echo '```'
+            cat "$SHA_PATH"
+            echo '```'
+          } > release-notes.md
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$IPA" "${IPA}.sha256" INSTALL.md docs/preview.png --clobber
-            gh release edit "$TAG" --notes-file build/release-notes.md
+            EXISTING_ASSETS="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$IPA_NAME"; then
+              echo "::error::Release $TAG 已存在且 IPA 资产 $IPA_NAME 已存在，拒绝覆盖历史版本。如需重新发布，请提升 MARKETING_VERSION 并打新 tag，不要删除或覆盖已有 Release/IPA。"
+              exit 1
+            fi
+            echo "Release $TAG 已存在但尚无 IPA 资产，补传缺失资产（不覆盖任何已有资产）。"
+            UPLOAD=()
+            for asset in "${ASSETS[@]}"; do
+              base="$(basename "$asset")"
+              if printf '%s\n' "$EXISTING_ASSETS" | grep -Fxq "$base"; then
+                echo "跳过已存在资产：$base"
+              else
+                UPLOAD+=("$asset")
+              fi
+            done
+            if [ "${#UPLOAD[@]}" -eq 0 ]; then
+              echo "::error::Release $TAG 无可补传资产，但 IPA 资产也不存在，状态异常，请人工检查。"
+              exit 1
+            fi
+            gh release upload "$TAG" "${UPLOAD[@]}"
           else
-            gh release create "$TAG" "$IPA" "${IPA}.sha256" INSTALL.md docs/preview.png --title "轻抖 LiteDouyin ${TAG}" --notes-file build/release-notes.md
+            echo "Release $TAG 不存在，创建新 Release。"
+            gh release create "$TAG" "${ASSETS[@]}" \
+              --verify-tag \
+              --title "轻抖 LiteDouyin ${TAG}" \
+              --notes-file release-notes.md
           fi
           gh release view "$TAG"
