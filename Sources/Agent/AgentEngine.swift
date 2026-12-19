@@ -8,7 +8,7 @@ import SwiftUI
 /// anything the official API does not support.
 @MainActor
 final class AgentEngine: ObservableObject {
-@Published var state: MascotState =.idle
+@Published var state: MascotState = .idle
 @Published var statusText: String = "待机中"
 @Published var isRunning = false
 @Published var pendingConfirmation: String? // prompt awaiting confirmation
@@ -113,7 +113,7 @@ if needsConfirm && !confirmed {
 self.state = .waiting
 self.statusText = "正在等待确认"
 self.pendingConfirmation = prompt
-record.status =.waitingConfirmation
+record.status = .waitingConfirmation
 step("等待用户确认（涉及发布/评论/私信/关注类动作）")
 let preview = toolResults.isEmpty
 ? "我已准备好草稿，确认后我会说明官方接口的实际支持情况，绝不假装已发送。"
