@@ -1,0 +1,118 @@
+name: Build & Release IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Extract source archive if present
+        run: |
+          if [ -f litedouyin-src.zip ]; then
+            unzip -o litedouyin-src.zip
+            rm litedouyin-src.zip
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "Extract LiteDouyin v1.0.0 source"
+              git push
+            fi
+          fi
+
+      - name: Select newest Xcode 26
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XCODE" ]; then sudo xcode-select -s "$XCODE/Contents/Developer"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Generate app icon & preview (original, programmatic)
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
+          python3 make_icon.py
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Run unit tests (simulator)
+        run: |
+          SIM=$(xcrun simctl list devices available | grep -E 'iPhone' | head -1 | sed -E 's/^[[:space:]]+//; s/ \(.*//')
+          echo "Simulator: $SIM"
+          xcodebuild test \
+            -project LiteDouyin.xcodeproj \
+            -scheme LiteDouyin \
+            -destination "platform=iOS Simulator,name=$SIM" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Build (unsigned, generic iOS device)
+        run: |
+          xcodebuild build \
+            -project LiteDouyin.xcodeproj \
+            -scheme LiteDouyin \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package unsigned IPA
+        id: pkg
+        run: |
+          VERSION=$(grep -m1 'MARKETING_VERSION:' project.yml | sed -E 's/.*MARKETING_VERSION:[[:space:]]*//; s/"//g')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n 1)
+          echo "App: $APP_PATH"
+          ls -la "$APP_PATH"
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          ditto "$APP_PATH" build/Payload/LiteDouyin.app
+          IPA="LiteDouyin-v${VERSION}-unsigned.ipa"
+          (cd build && zip -qr "$IPA" Payload)
+          ls -lh "build/$IPA"
+          shasum -a 256 "build/$IPA" | tee "build/$IPA.sha256"
+          unzip -l "build/$IPA" | head -20
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: litedouyin-unsigned-ipa
+          path: |
+            build/LiteDouyin-v*-unsigned.ipa
+            build/LiteDouyin-v*-unsigned.ipa.sha256
+            docs/preview.png
+          retention-days: 30
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${{ steps.pkg.outputs.version }}"
+          TAG="v${VERSION}"
+          IPA="build/LiteDouyin-v${VERSION}-unsigned.ipa"
+          {
+            echo "轻抖 LiteDouyin ${TAG}（未签名 IPA，需用全能签等工具个人签名后安装）"
+            echo ""
+            echo "安装说明见附件 INSTALL.md；功能与官方接口能力边界见仓库 README 与 docs/CAPABILITY_MATRIX.md。"
+            echo ""
+            echo "SHA256:"
+            cat "${IPA}.sha256"
+          } > build/release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA" "${IPA}.sha256" INSTALL.md docs/preview.png --clobber
+            gh release edit "$TAG" --notes-file build/release-notes.md
+          else
+            gh release create "$TAG" "$IPA" "${IPA}.sha256" INSTALL.md docs/preview.png --title "轻抖 LiteDouyin ${TAG}" --notes-file build/release-notes.md
+          fi
+          gh release view "$TAG"
