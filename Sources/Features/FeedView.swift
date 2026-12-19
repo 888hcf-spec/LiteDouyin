@@ -1,0 +1,479 @@
+import SwiftUI
+import PhotosUI
+
+enum FeedChannel: String, CaseIterable {
+    case recommend = "推荐"
+    case following = "关注"
+    case local = "本地"
+}
+
+/// Full-screen vertical paging feed with real AVPlayer playback.
+/// Sources are always labelled: Douyin authorized works, local imports,
+/// manual direct links, and clearly-marked sample streams. The official
+/// Douyin recommendation feed is not open to third parties — we say so.
+struct FeedView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var douyin: DouyinManager
+    @StateObject private var player = PlayerController()
+    @State private var channel: FeedChannel = .recommend
+    @State private var currentID: String?
+    @State private var commentVideo: VideoItem?
+    @State private var showPublish = false
+    @State private var showAddLink = false
+    @State private var showMessages = false
+    @State private var showChannelNote = false
+
+    var feedVideos: [VideoItem] {
+        switch channel {
+        case .recommend:
+            return store.videos
+        case .following:
+            return store.videos.filter { store.followedAuthors.contains($0.author) }
+        case .local:
+            return store.videos.filter { $0.source == .local }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if feedVideos.isEmpty {
+                    emptyState
+                } else {
+                    pagingFeed
+                }
+                topBar
+            }
+            .navigationBarHidden(true)
+            .sheet(item: $commentVideo) { video in
+                CommentsView(video: video)
+                    .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: $showPublish) { PublishView() }
+            .sheet(isPresented: $showAddLink) { AddLinkView() }
+            .sheet(isPresented: $showMessages) { MessagesView() }
+            .alert("关于推荐流", isPresented: $showChannelNote) {
+                Button("知道了", role: .cancel) {}
+            } message: {
+                Text("抖音官方开放平台未开放推荐流/同城流接口。轻抖首页只播放：抖音授权作品、你导入的本地视频、手动添加的直链，以及明确标注的示例源。绝不冒充官方推荐。")
+            }
+            .onAppear { loadCurrent() }
+            .onDisappear { player.pause() }
+            .onChange(of: channel) { _, _ in
+                currentID = feedVideos.first?.id
+                loadCurrent()
+            }
+            .onChange(of: currentID) { _, _ in loadCurrent() }
+        }
+    }
+
+    private var pagingFeed: some View {
+        GeometryReader { geo in
+            ScrollView(.vertical, showsIndicators: false) {
+                LazyVStack(spacing: 0) {
+                    ForEach(feedVideos) { video in
+                        VideoPageView(video: video,
+                                      isCurrent: video.id == (currentID ?? feedVideos.first?.id),
+                                      player: player,
+                                      onComment: { commentVideo = video })
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .id(video.id)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.paging)
+            .scrollPosition(id: $currentID)
+            .ignoresSafeArea()
+        }
+    }
+
+    private var topBar: some View {
+        VStack {
+            HStack(spacing: 10) {
+                GlassGroup {
+                    HStack(spacing: 4) {
+                        ForEach(FeedChannel.allCases, id: \.self) { ch in
+                            Button(ch.rawValue) { channel = ch }
+                                .font(.subheadline.weight(channel == ch ? .bold : .regular))
+                                .foregroundStyle(channel == ch ? Color.primary : Color.secondary)
+                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .background(channel == ch ? Color.primary.opacity(0.10) : Color.clear,
+                                            in: Capsule())
+                        }
+                    }
+                    .padding(4)
+                    .glassCapsule()
+                }
+                Button { showChannelNote = true } label: {
+                    Image(systemName: "info.circle").foregroundStyle(.white.opacity(0.85))
+                }
+                Spacer()
+                Button { showMessages = true } label: {
+                    Image(systemName: "bell.fill")
+                        .foregroundStyle(.white)
+                        .padding(10)
+                        .glassCircle()
+                        .overlay(alignment: .topTrailing) {
+                            if store.unreadCount > 0 {
+                                Circle().fill(Theme.like).frame(width: 9, height: 9)
+                            }
+                        }
+                }
+                Button { showAddLink = true } label: {
+                    Image(systemName: "link")
+                        .foregroundStyle(.white).padding(10).glassCircle()
+                }
+                Button { showPublish = true } label: {
+                    Image(systemName: "plus")
+                        .font(.headline).foregroundStyle(.white)
+                        .padding(11).glassCapsule(tint: Theme.accent)
+                }
+                .accessibilityLabel("发布")
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
+            Spacer()
+        }
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            MascotView(state: .idle, size: 88)
+            Text(channel == .following ? "还没有关注作者的视频" : "这里还没有视频")
+                .font(.headline).foregroundStyle(.white)
+            Text(channel == .following
+                 ? "在视频右侧点头像下方的「+」关注作者（本地关注），或登录抖音同步作品。"
+                 : "导入本地视频、添加直链，或登录抖音同步授权作品。")
+                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                .multilineTextAlignment(.center).padding(.horizontal, 32)
+            Button("导入 / 发布视频") { showPublish = true }
+                .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func loadCurrent() {
+        guard let video = feedVideos.first(where: { $0.id == currentID }) ?? feedVideos.first else {
+            player.stop()
+            return
+        }
+        if currentID == nil { currentID = video.id }
+        player.load(videoID: video.id, url: store.playableURL(for: video))
+        store.recordHistory(video)
+    }
+}
+
+// MARK: - Single video page
+
+struct VideoPageView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var douyin: DouyinManager
+    var video: VideoItem
+    var isCurrent: Bool
+    @ObservedObject var player: PlayerController
+    var onComment: () -> Void
+    @State private var heartScale: CGFloat = 0
+    @State private var showMenu = false
+
+    var body: some View {
+        ZStack {
+            Color.black
+            if isCurrent && video.isPlayable {
+                PlayerLayerView(player: player.player)
+                    .ignoresSafeArea()
+            } else {
+                CoverView(video: video).ignoresSafeArea()
+            }
+            LinearGradient(colors: [.clear, .black.opacity(0.55)],
+                           startPoint: .center, endPoint: .bottom)
+                .ignoresSafeArea()
+
+            if isCurrent && !player.isPlaying && video.isPlayable {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 54)).foregroundStyle(.white.opacity(0.9))
+                    .padding(22).glassCircle()
+            }
+            if heartScale > 0 {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 96)).foregroundStyle(Theme.like)
+                    .scaleEffect(heartScale)
+                    .opacity(heartScale > 1 ? 0 : 1)
+            }
+            if isCurrent && !player.loadError.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle").font(.title)
+                    Text("播放失败：\(player.loadError)").font(.caption)
+                        .multilineTextAlignment(.center).padding(.horizontal, 24)
+                }
+                .foregroundStyle(.white)
+            }
+            if !video.isPlayable {
+                VStack(spacing: 10) {
+                    Text("该作品官方接口未返回可播地址").font(.subheadline.bold())
+                    if !video.originalURL.isEmpty, let url = URL(string: video.originalURL) {
+                        Link(destination: url) {
+                            Label("在抖音打开原视频", systemImage: "arrow.up.forward.app")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(16).glassRounded()
+            }
+
+            VStack {
+                Spacer()
+                HStack(alignment: .bottom, spacing: 12) {
+                    infoColumn
+                    Spacer()
+                    actionRail
+                }
+                .padding(.horizontal, 14)
+                progressBar
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if !store.likedIDs.contains(video.id) { store.toggleLike(video) }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.55)) { heartScale = 1 }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                withAnimation(.easeOut(duration: 0.3)) { heartScale = 1.4 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { heartScale = 0 }
+            }
+        }
+        .onTapGesture(count: 1) {
+            if isCurrent && video.isPlayable { player.toggle() }
+        }
+        .onLongPressGesture { showMenu = true }
+        .confirmationDialog(video.title, isPresented: $showMenu, titleVisibility: .visible) {
+            Button(store.favoriteIDs.contains(video.id) ? "取消收藏" : "收藏") {
+                store.toggleFavorite(video)
+            }
+            Button("不感兴趣 / 删除此条", role: .destructive) { store.deleteVideo(video) }
+            Button("举报（本地记录）") {
+                store.notify(title: "已记录举报", body: "《\(video.title)》已在本地记录。官方举报接口未开放，如需处理请在抖音 App 内举报。")
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private var infoColumn: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("@\(video.author)").font(.headline).foregroundStyle(.white)
+            Text(video.title).font(.subheadline).foregroundStyle(.white)
+                .lineLimit(2)
+            if !video.caption.isEmpty && video.caption != video.title {
+                Text(video.caption).font(.caption).foregroundStyle(.white.opacity(0.85))
+                    .lineLimit(2)
+            }
+            if !video.tags.isEmpty {
+                Text(video.tags.map { "#\($0)" }.joined(separator: " "))
+                    .font(.caption).foregroundStyle(Theme.accent)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "music.note").font(.caption2)
+                Text(video.music.isEmpty ? "原声" : video.music).font(.caption)
+                Text("· \(video.source.label)").font(.caption2)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .glassCapsule()
+            }
+            .foregroundStyle(.white.opacity(0.9))
+        }
+        .frame(maxWidth: 300, alignment: .leading)
+    }
+
+    private var actionRail: some View {
+        VStack(spacing: 18) {
+            VStack(spacing: 4) {
+                AvatarView(urlString: video.avatarURL, name: video.author, size: 48)
+                Button {
+                    store.toggleFollow(author: video.author)
+                } label: {
+                    Image(systemName: store.followedAuthors.contains(video.author) ? "checkmark" : "plus")
+                        .font(.caption2.bold()).foregroundStyle(.white)
+                        .padding(4).background(Theme.like, in: Circle())
+                }
+                .offset(y: -10)
+            }
+            railButton(icon: store.likedIDs.contains(video.id) ? "heart.fill" : "heart",
+                       tint: store.likedIDs.contains(video.id) ? Theme.like : .white,
+                       label: Format.compactNumber(video.likeCount + (store.likedIDs.contains(video.id) ? 1 : 0))) {
+                store.toggleLike(video)
+            }
+            railButton(icon: "bubble.left.fill", tint: .white,
+                       label: Format.compactNumber(video.commentCount + store.commentsFor(video.id).count)) {
+                onComment()
+            }
+            railButton(icon: store.favoriteIDs.contains(video.id) ? "star.fill" : "star",
+                       tint: store.favoriteIDs.contains(video.id) ? .yellow : .white,
+                       label: "收藏") {
+                store.toggleFavorite(video)
+            }
+            if let shareURL = shareURL {
+                ShareLink(item: shareURL) {
+                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: .white, label: "分享")
+                }
+            } else {
+                ShareLink(item: "\(video.title) —— 来自轻抖") {
+                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: .white, label: "分享")
+                }
+            }
+        }
+        .padding(.bottom, 8)
+    }
+
+    private var shareURL: URL? {
+        if !video.originalURL.isEmpty { return URL(string: video.originalURL) }
+        if !video.playURL.isEmpty { return URL(string: video.playURL) }
+        return store.localFileURL(for: video)
+    }
+
+    private func railButton(icon: String, tint: Color, label: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { railLabel(icon: icon, tint: tint, label: label) }
+    }
+    private func railLabel(icon: String, tint: Color, label: String) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon).font(.system(size: 30)).foregroundStyle(tint)
+                .shadow(color: .black.opacity(0.4), radius: 4)
+            Text(label).font(.caption2).foregroundStyle(.white)
+        }
+    }
+
+    private var progressBar: some View {
+        VStack(spacing: 2) {
+            if isCurrent && player.duration > 0 {
+                Slider(value: Binding(
+                    get: { min(player.currentTime, player.duration) },
+                    set: { player.seek(to: $0) }),
+                       in: 0...max(player.duration, 0.1))
+                    .tint(Theme.accent)
+                    .controlSize(.mini)
+                HStack {
+                    Text(Format.duration(player.currentTime))
+                    Spacer()
+                    Text(Format.duration(player.duration))
+                }
+                .font(.caption2).foregroundStyle(.white.opacity(0.8))
+            }
+        }
+    }
+}
+
+// MARK: - Comments (local; official comment APIs are not open)
+
+struct CommentsView: View {
+    @EnvironmentObject var store: AppStore
+    @EnvironmentObject var douyin: DouyinManager
+    var video: VideoItem
+    @State private var text = ""
+    @State private var replyTo: CommentItem?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Text("本地评论 · 抖音评论发布官方未开放，评论只保存在本机")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+                List(store.commentsFor(video.id)) { comment in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(comment.author).font(.subheadline.bold())
+                            Spacer()
+                            Button {
+                                store.toggleCommentLike(comment)
+                            } label: {
+                                Label("\(comment.likeCount)", systemImage: "heart")
+                                    .font(.caption)
+                            }
+                        }
+                        if !comment.replyToID.isEmpty {
+                            Text("回复一条评论").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Text(comment.text).font(.body)
+                        HStack {
+                            Text(Format.date(comment.createdAt)).font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Button("回复") { replyTo = comment }
+                                .font(.caption)
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                if let replyTo {
+                    HStack {
+                        Text("回复 \(replyTo.author)：\(replyTo.text.prefix(20))")
+                            .font(.caption).lineLimit(1)
+                        Spacer()
+                        Button("取消") { self.replyTo = nil }.font(.caption)
+                    }
+                    .padding(.horizontal).padding(.top, 6)
+                }
+                HStack(spacing: 10) {
+                    TextField("说点什么…", text: $text, axis: .vertical)
+                        .lineLimit(1...3)
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .glassCapsule()
+                    Button("发送") {
+                        let author = douyin.profile?.nickname ?? "我"
+                        store.addComment(videoID: video.id, text: text, author: author,
+                                         replyToID: replyTo?.id ?? "")
+                        text = ""
+                        replyTo = nil
+                    }
+                    .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                .padding(12)
+            }
+            .navigationTitle("评论 \(store.commentsFor(video.id).count)")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+// MARK: - Add direct link
+
+struct AddLinkView: View {
+    @EnvironmentObject var store: AppStore
+    @Environment(\.dismiss) var dismiss
+    @State private var urlText = ""
+    @State private var title = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("视频直链（mp4 / HLS）") {
+                    TextField("https://…", text: $urlText)
+                        .keyboardType(.URL).autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField("标题（可选）", text: $title)
+                }
+                Section {
+                    Text("仅添加你有权观看/下载的直链。轻抖不会解析抖音分享链接或绕过平台限制。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("添加直链视频")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("添加") {
+                        let item = VideoItem(
+                            id: "remote-" + UUID().uuidString,
+                            title: title.isEmpty ? "直链视频" : title,
+                            author: "手动添加", source: .remote,
+                            playURL: urlText.trimmingCharacters(in: .whitespaces))
+                        store.addVideo(item)
+                        dismiss()
+                    }
+                    .disabled(URL(string: urlText.trimmingCharacters(in: .whitespaces)) == nil)
+                }
+            }
+        }
+    }
+}

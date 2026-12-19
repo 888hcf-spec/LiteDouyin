@@ -1,0 +1,55 @@
+name: LiteDouyin
+options:
+  bundleIdPrefix: com.litedouyin
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  LiteDouyin:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.litedouyin.app
+        MARKETING_VERSION: 1.0.0
+        CURRENT_PROJECT_VERSION: 1
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        INFOPLIST_FILE: Sources/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: "NO"
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: "NO"
+  LiteDouyinTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: LiteDouyin
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.litedouyin.app.tests
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LiteDouyin.app/LiteDouyin"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGNING_ALLOWED: "NO"
+schemes:
+  LiteDouyin:
+    build:
+      targets:
+        LiteDouyin: all
+        LiteDouyinTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - LiteDouyinTests
+    archive:
+      config: Release
