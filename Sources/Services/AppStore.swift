@@ -19,6 +19,10 @@ final class AppStore: ObservableObject {
     @Published var searchHistory: [String] = []
     @Published var chatMessages: [ChatMessage] = []
     @Published var agentTasks: [AgentTaskRecord] = []
+    @Published var pendingActions: [PendingAction] = []
+    /// Account namespace for local data isolation: "guest" when logged out,
+    /// otherwise the Douyin open_id. Each namespace has its own data file.
+    @Published var accountNamespace: String = "guest"
     @Published var modelConfigs: [ModelConfig] = ModelConfig.defaults()
     @Published var selectedModelID: String = ""
     @Published var selectedTab: Int = 0
@@ -44,7 +48,15 @@ final class AppStore: ObservableObject {
     nonisolated static var videosURL: URL { documentsURL.appendingPathComponent("Videos", isDirectory: true) }
     nonisolated static var coversURL: URL { documentsURL.appendingPathComponent("Covers", isDirectory: true) }
     nonisolated static var exportsURL: URL { documentsURL.appendingPathComponent("Exports", isDirectory: true) }
-    private nonisolated static var dataURL: URL { documentsURL.appendingPathComponent("litedouyin-data.json") }
+    nonisolated static func dataURL(namespace: String) -> URL {
+        let safe = namespace.unicodeScalars.map { scalar -> Character in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "-" ? Character(scalar) : "_"
+        }
+        return documentsURL.appendingPathComponent("litedouyin-data-\(String(safe)).json")
+    }
+    private nonisolated static var legacyDataURL: URL {
+        documentsURL.appendingPathComponent("litedouyin-data.json")
+    }
 
     func localFileURL(for video: VideoItem) -> URL? {
         guard !video.localFileName.isEmpty else { return nil }
@@ -76,14 +88,69 @@ final class AppStore: ObservableObject {
         var searchHistory: [String]
         var chatMessages: [ChatMessage]
         var agentTasks: [AgentTaskRecord]
+        var pendingActions: [PendingAction]
         var modelConfigs: [ModelConfig]
         var selectedModelID: String
+
+        enum CodingKeys: String, CodingKey {
+            case videos, likedIDs, favoriteIDs, followedAuthors, historyIDs,
+                 comments, drafts, notifications, searchHistory, chatMessages,
+                 agentTasks, pendingActions, modelConfigs, selectedModelID
+        }
+        init(videos: [VideoItem], likedIDs: [String], favoriteIDs: [String],
+             followedAuthors: [String], historyIDs: [String], comments: [CommentItem],
+             drafts: [Draft], notifications: [NotificationItem], searchHistory: [String],
+             chatMessages: [ChatMessage], agentTasks: [AgentTaskRecord],
+             pendingActions: [PendingAction], modelConfigs: [ModelConfig],
+             selectedModelID: String) {
+            self.videos = videos; self.likedIDs = likedIDs; self.favoriteIDs = favoriteIDs
+            self.followedAuthors = followedAuthors; self.historyIDs = historyIDs
+            self.comments = comments; self.drafts = drafts; self.notifications = notifications
+            self.searchHistory = searchHistory; self.chatMessages = chatMessages
+            self.agentTasks = agentTasks; self.pendingActions = pendingActions
+            self.modelConfigs = modelConfigs; self.selectedModelID = selectedModelID
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            videos = try c.decodeIfPresent([VideoItem].self, forKey: .videos) ?? []
+            likedIDs = try c.decodeIfPresent([String].self, forKey: .likedIDs) ?? []
+            favoriteIDs = try c.decodeIfPresent([String].self, forKey: .favoriteIDs) ?? []
+            followedAuthors = try c.decodeIfPresent([String].self, forKey: .followedAuthors) ?? []
+            historyIDs = try c.decodeIfPresent([String].self, forKey: .historyIDs) ?? []
+            comments = try c.decodeIfPresent([CommentItem].self, forKey: .comments) ?? []
+            drafts = try c.decodeIfPresent([Draft].self, forKey: .drafts) ?? []
+            notifications = try c.decodeIfPresent([NotificationItem].self, forKey: .notifications) ?? []
+            searchHistory = try c.decodeIfPresent([String].self, forKey: .searchHistory) ?? []
+            chatMessages = try c.decodeIfPresent([ChatMessage].self, forKey: .chatMessages) ?? []
+            agentTasks = try c.decodeIfPresent([AgentTaskRecord].self, forKey: .agentTasks) ?? []
+            pendingActions = try c.decodeIfPresent([PendingAction].self, forKey: .pendingActions) ?? []
+            modelConfigs = try c.decodeIfPresent([ModelConfig].self, forKey: .modelConfigs) ?? []
+            selectedModelID = try c.decodeIfPresent(String.self, forKey: .selectedModelID) ?? ""
+        }
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(videos, forKey: .videos)
+            try c.encode(likedIDs, forKey: .likedIDs)
+            try c.encode(favoriteIDs, forKey: .favoriteIDs)
+            try c.encode(followedAuthors, forKey: .followedAuthors)
+            try c.encode(historyIDs, forKey: .historyIDs)
+            try c.encode(comments, forKey: .comments)
+            try c.encode(drafts, forKey: .drafts)
+            try c.encode(notifications, forKey: .notifications)
+            try c.encode(searchHistory, forKey: .searchHistory)
+            try c.encode(chatMessages, forKey: .chatMessages)
+            try c.encode(agentTasks, forKey: .agentTasks)
+            try c.encode(pendingActions, forKey: .pendingActions)
+            try c.encode(modelConfigs, forKey: .modelConfigs)
+            try c.encode(selectedModelID, forKey: .selectedModelID)
+        }
     }
 
     init() {
         for dir in [Self.videosURL, Self.coversURL, Self.exportsURL] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
+        migrateLegacyDataIfNeeded()
         load()
         if videos.isEmpty {
             videos = Self.sampleVideos()
@@ -93,8 +160,62 @@ final class AppStore: ObservableObject {
         if selectedModelID.isEmpty { selectedModelID = modelConfigs[0].id }
     }
 
+    private func migrateLegacyDataIfNeeded() {
+        let guest = Self.dataURL(namespace: "guest")
+        if !FileManager.default.fileExists(atPath: guest.path),
+           FileManager.default.fileExists(atPath: Self.legacyDataURL.path) {
+            try? FileManager.default.copyItem(at: Self.legacyDataURL, to: guest)
+        }
+    }
+
+    /// Switch local-data namespace (guest <-> Douyin open_id). Current data
+    /// is saved first; the target namespace loads its own file, so accounts
+    /// never see each other's likes/drafts/chat.
+    func switchAccount(namespace: String) {
+        let target = namespace.isEmpty ? "guest" : namespace
+        guard target != accountNamespace else { return }
+        save()
+        accountNamespace = target
+        videos = []; likedIDs = []; favoriteIDs = []; followedAuthors = []
+        historyIDs = []; comments = []; drafts = []; notifications = []
+        searchHistory = []; chatMessages = []; agentTasks = []; pendingActions = []
+        load()
+        if target == "guest" && videos.isEmpty {
+            videos = Self.sampleVideos()
+        }
+        if selectedModelID.isEmpty { selectedModelID = modelConfigs[0].id }
+        save()
+    }
+
+    /// Delete one namespace's local data file (account cleanup on logout).
+    func clearAccountData(namespace: String) {
+        let url = Self.dataURL(namespace: namespace)
+        try? FileManager.default.removeItem(at: url)
+        if namespace == accountNamespace {
+            videos = []; likedIDs = []; favoriteIDs = []; followedAuthors = []
+            historyIDs = []; comments = []; drafts = []; notifications = []
+            searchHistory = []; chatMessages = []; agentTasks = []; pendingActions = []
+            if namespace == "guest" { videos = Self.sampleVideos() }
+            save()
+        }
+    }
+
+    func addPendingAction(_ action: PendingAction) {
+        pendingActions.removeAll { $0.id == action.id }
+        pendingActions.append(action)
+        save()
+    }
+    func updatePendingAction(_ action: PendingAction) {
+        if let i = pendingActions.firstIndex(where: { $0.id == action.id }) {
+            pendingActions[i] = action
+        } else {
+            pendingActions.append(action)
+        }
+        save()
+    }
+
     private func load() {
-        guard let data = try? Data(contentsOf: Self.dataURL),
+        guard let data = try? Data(contentsOf: Self.dataURL(namespace: accountNamespace)),
               let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
         videos = snap.videos
         likedIDs = Set(snap.likedIDs)
@@ -107,6 +228,7 @@ final class AppStore: ObservableObject {
         searchHistory = snap.searchHistory
         chatMessages = snap.chatMessages
         agentTasks = snap.agentTasks
+        pendingActions = snap.pendingActions
         if !snap.modelConfigs.isEmpty { modelConfigs = snap.modelConfigs }
         selectedModelID = snap.selectedModelID
     }
@@ -117,10 +239,18 @@ final class AppStore: ObservableObject {
             followedAuthors: Array(followedAuthors), historyIDs: historyIDs,
             comments: comments, drafts: drafts, notifications: notifications,
             searchHistory: searchHistory, chatMessages: Array(chatMessages.suffix(200)),
-            agentTasks: Array(agentTasks.suffix(100)), modelConfigs: modelConfigs,
+            agentTasks: Array(agentTasks.suffix(100)),
+            pendingActions: Array(pendingActions.suffix(50)),
+            modelConfigs: modelConfigs,
             selectedModelID: selectedModelID)
+        // NOTE: ModelConfig carries no API key; keys live in Keychain only,
+        // so this JSON never contains secrets.
         if let data = try? JSONEncoder().encode(snap) {
-            try? data.write(to: Self.dataURL, options: .atomic)
+            // completeUntilFirstUserAuthentication: encrypted at rest until
+            // first unlock after boot, still writable by background sync
+            // afterwards (unlike .complete, which would break it).
+            try? data.write(to: Self.dataURL(namespace: accountNamespace),
+                            options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
 

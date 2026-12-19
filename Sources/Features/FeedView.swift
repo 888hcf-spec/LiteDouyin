@@ -78,6 +78,8 @@ struct FeedView: View {
                                       player: player,
                                       onComment: { commentVideo = video })
                             .frame(width: geo.size.width, height: geo.size.height)
+                            .opacity(video.id == (currentID ?? feedVideos.first?.id) ? 1 : 0.9)
+                            .animation(.easeInOut(duration: 0.25), value: currentID)
                             .id(video.id)
                     }
                 }
@@ -95,7 +97,9 @@ struct FeedView: View {
                 GlassGroup {
                     HStack(spacing: 4) {
                         ForEach(FeedChannel.allCases, id: \.self) { ch in
-                            Button(ch.rawValue) { channel = ch }
+                            Button(ch.rawValue) {
+                                withAnimation(.easeInOut(duration: 0.2)) { channel = ch }
+                            }
                                 .font(.subheadline.weight(channel == ch ? .bold : .regular))
                                 .foregroundStyle(channel == ch ? Color.primary : Color.secondary)
                                 .padding(.horizontal, 12).padding(.vertical, 7)
@@ -162,6 +166,17 @@ struct FeedView: View {
         if currentID == nil { currentID = video.id }
         player.load(videoID: video.id, url: store.playableURL(for: video))
         store.recordHistory(video)
+        // 预加载下一条（及上一条），滑动切换时直接复用已缓冲的 item。
+        let videos = feedVideos
+        guard let index = videos.firstIndex(where: { $0.id == video.id }) else { return }
+        if index + 1 < videos.count {
+            let next = videos[index + 1]
+            player.preload(videoID: next.id, url: store.playableURL(for: next))
+        }
+        if index > 0 {
+            let previous = videos[index - 1]
+            player.preload(videoID: previous.id, url: store.playableURL(for: previous))
+        }
     }
 }
 
@@ -181,8 +196,14 @@ struct VideoPageView: View {
         ZStack {
             Color.black
             if isCurrent && video.isPlayable {
+                // 缓冲时先垫封面占位，播起来后播放层淡入盖住封面。
+                if player.isBuffering {
+                    CoverView(video: video).ignoresSafeArea()
+                }
                 PlayerLayerView(player: player.player)
                     .ignoresSafeArea()
+                    .opacity(player.isBuffering ? 0 : 1)
+                    .animation(.easeInOut(duration: 0.25), value: player.isBuffering)
             } else {
                 CoverView(video: video).ignoresSafeArea()
             }
@@ -190,7 +211,12 @@ struct VideoPageView: View {
                            startPoint: .center, endPoint: .bottom)
                 .ignoresSafeArea()
 
-            if isCurrent && !player.isPlaying && video.isPlayable {
+            if isCurrent && player.isBuffering && video.isPlayable && player.loadError.isEmpty {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.2)
+                    .padding(18).glassCircle()
+            } else if isCurrent && !player.isPlaying && video.isPlayable {
                 Image(systemName: "play.fill")
                     .font(.system(size: 54)).foregroundStyle(.white.opacity(0.9))
                     .padding(22).glassCircle()
@@ -282,6 +308,12 @@ struct VideoPageView: View {
                     .glassCapsule()
             }
             .foregroundStyle(.white.opacity(0.9))
+            // 计数口径：抖音作品的赞/评论数是抖音数据，本地点赞单独标注；
+            // 非抖音作品只有本地互动，计数仅在本机。
+            Text(video.source == .douyin ? "抖音数据 · ♥ 本地" : "本地互动")
+                .font(.caption2).foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 7).padding(.vertical, 2)
+                .glassCapsule()
         }
         .frame(maxWidth: 300, alignment: .leading)
     }
@@ -299,13 +331,19 @@ struct VideoPageView: View {
                 }
                 .offset(y: -10)
             }
+            // 抖音作品只显示抖音原始计数，本地点赞/评论不混入（见 info 区标签）；
+            // 非抖音作品显示本地互动计数。
             railButton(icon: store.likedIDs.contains(video.id) ? "heart.fill" : "heart",
                        tint: store.likedIDs.contains(video.id) ? Theme.like : .white,
-                       label: Format.compactNumber(video.likeCount + (store.likedIDs.contains(video.id) ? 1 : 0))) {
+                       label: Format.compactNumber(video.source == .douyin
+                           ? video.likeCount
+                           : video.likeCount + (store.likedIDs.contains(video.id) ? 1 : 0))) {
                 store.toggleLike(video)
             }
             railButton(icon: "bubble.left.fill", tint: .white,
-                       label: Format.compactNumber(video.commentCount + store.commentsFor(video.id).count)) {
+                       label: Format.compactNumber(video.source == .douyin
+                           ? video.commentCount
+                           : video.commentCount + store.commentsFor(video.id).count)) {
                 onComment()
             }
             railButton(icon: store.favoriteIDs.contains(video.id) ? "star.fill" : "star",

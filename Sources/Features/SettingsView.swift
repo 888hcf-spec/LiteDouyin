@@ -1,10 +1,12 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var douyin: DouyinManager
     @Environment(\.dismiss) var dismiss
     @State private var manualCode = ""
+    @State private var manualState = ""
     @State private var showClearConfirm = false
 
     var body: some View {
@@ -29,13 +31,32 @@ struct SettingsView: View {
                     }
                 }
                 Section("抖音授权（官方开放平台）") {
+                    HStack {
+                        Text("登录状态")
+                        Spacer()
+                        Text(douyin.loginState.label)
+                            .foregroundStyle(douyin.loginState == .loggedIn ? .green : .orange)
+                    }
                     TextField("client_key", text: $douyin.clientKey)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    SecureField("client_secret（存 Keychain）", text: $douyin.clientSecret)
+                    SecureField("client_secret（直连模式，存 Keychain）", text: $douyin.clientSecret)
+                    TextField("服务端交换地址（可选，生产推荐）", text: $douyin.serverExchangeURL)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
                     TextField("回调地址 redirect_uri", text: $douyin.redirectURI)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
                     TextField("scopes（逗号分隔）", text: $douyin.scopes)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    HStack {
+                        Button("复制推荐 scopes") {
+                            UIPasteboard.general.string = "user_info,video.list,following.list,fans.list"
+                        }
+                        Spacer()
+                        Button("复制回调示例") {
+                            UIPasteboard.general.string = "litedouyin://oauth"
+                        }
+                    }
+                    .font(.caption)
                     Button("保存授权配置") {
                         douyin.saveConfig()
                         store.notify(title: "抖音授权配置已保存", body: "凭证保存在 Keychain，不会上传。")
@@ -44,24 +65,40 @@ struct SettingsView: View {
                         Button("同步账号数据") {
                             Task {
                                 let videos = await douyin.syncAll()
-                                store.replaceDouyinVideos(videos)
+                                if douyin.isLoggedIn && !douyin.openID.isEmpty {
+                                    store.switchAccount(namespace: douyin.openID)
+                                    store.replaceDouyinVideos(videos)
+                                }
                             }
                         }
-                        Button("退出登录 / 撤销本地授权", role: .destructive) {
-                            douyin.logout()
-                            store.replaceDouyinVideos([])
+                        Button("退出登录并清除该账号本地数据", role: .destructive) {
+                            let namespace = douyin.openID
+                            douyin.logout(clearAccountData: true)
+                            if !namespace.isEmpty {
+                                store.clearAccountData(namespace: namespace)
+                            }
+                            store.switchAccount(namespace: "guest")
                         }
                     } else {
                         Button("用官方授权页登录抖音") { douyin.startAuthorization() }
                     }
                     TextField("手动粘贴授权 code（回调为 https 时）", text: $manualCode)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Button("用 code 换取登录") {
-                        Task { await douyin.exchangeCode(manualCode.trimmingCharacters(in: .whitespaces)) }
+                    TextField("手动粘贴回调 state（与 code 一起）", text: $manualState)
+                        .autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Button("用 code + state 换取登录") {
+                        Task {
+                            await douyin.exchangeManualCode(manualCode, state: manualState)
+                            if douyin.isLoggedIn && !douyin.openID.isEmpty {
+                                store.switchAccount(namespace: douyin.openID)
+                            }
+                        }
                     }
                     .disabled(manualCode.trimmingCharacters(in: .whitespaces).isEmpty)
-                    Text("需先在 open.douyin.com 入驻并创建应用、申请能力审核。client_secret 与 token 只存本机 Keychain，绝不进仓库。")
+                    Text("接入指引：1）在 open.douyin.com 入驻并创建移动/网站应用；2）在应用里配置回调地址（与上方一致）；3）申请 user_info、video.list 等能力并等审核；4）把 client_key 填到这里。")
                         .font(.caption).foregroundStyle(.secondary)
+                    Text("安全提示：client_secret 放在手机 App 里可被提取，Keychain 不是保险箱。生产环境请填「服务端交换地址」，由你自己的服务端持有 secret 换 Token（设计见仓库 docs/SECURITY.md）；直连模式仅适合个人开发者自用。手动粘贴 code 时请同时粘贴 state 校验；没有待验证授权时无法校验 state，请确认 code 来源可信。")
+                        .font(.caption).foregroundStyle(.orange)
                     if !douyin.lastError.isEmpty {
                         Text(douyin.lastError).font(.caption).foregroundStyle(.orange)
                     }
@@ -81,7 +118,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.0.0").foregroundStyle(.secondary)
+                        Text("1.1.0").foregroundStyle(.secondary)
                     }
                     Text("轻抖是独立开发的第三方客户端，与抖音及字节跳动无隶属关系。无广告、无广告 SDK；AI 模型由用户自备 API Key。开源许可见仓库 README。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -105,7 +142,7 @@ struct ModelSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Text("API Key 只保存在 iOS Keychain，不会写进源码或上传。OpenAI 兼容类支持流式输出。")
+                Text("API Key 只保存在 iOS Keychain，不会写进源码或上传。五家供应商均支持 Tool Calling：OpenAI 兼容类流式输出并解析 tool_calls，Claude/Gemini 工具轮次非流式。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(store.modelConfigs) { config in

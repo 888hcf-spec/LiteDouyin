@@ -21,6 +21,14 @@ struct MascotView: View {
     var size: CGFloat = 96
     @State private var bob = false
     @State private var blink = false
+    @State private var breathe = false
+    @State private var bounceScale: CGFloat = 1
+
+    /// thinking/working 时轻微呼吸缩放，其余状态不缩放。
+    private var breathingScale: CGFloat {
+        guard state == .thinking || state == .working else { return 1 }
+        return breathe ? 1.04 : 0.98
+    }
 
     var body: some View {
         ZStack {
@@ -44,15 +52,33 @@ struct MascotView: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .overlay(Circle().strokeBorder(Color.white.opacity(0.5), lineWidth: 1))
+        .overlay(Circle().strokeBorder(
+            LinearGradient(colors: [Color.white.opacity(0.65), Color.white.opacity(0.15)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing),
+            lineWidth: 1))
         .offset(y: bob ? -size * 0.03 : size * 0.03)
+        .scaleEffect(breathingScale * bounceScale)
         .animation(.easeInOut(duration: state == .thinking || state == .working ? 0.7 : 1.6)
             .repeatForever(autoreverses: true), value: bob)
+        .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: breathe)
         .onAppear {
             bob = true
             blink = true
+            breathe = true
+            if state == .success { popSuccess() }
+        }
+        .onChange(of: state) { _, newState in
+            if newState == .success { popSuccess() }
         }
         .accessibilityLabel("轻抖 AI 吉祥物小轻，\(state.label)")
+    }
+
+    /// success 时弹跳一次：先放大，再用弹簧动画收回。
+    private func popSuccess() {
+        bounceScale = 1.12
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.45)) {
+            bounceScale = 1
+        }
     }
 
     @ViewBuilder

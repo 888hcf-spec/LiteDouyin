@@ -8,15 +8,26 @@ struct AgentTool: Identifiable {
     var id: String
     var title: String
     var keywords: [String]
+    /// Model-facing description for Tool Calling.
+    var toolDescription: String = ""
+    /// JSON Schema (as JSON text) for the tool parameters object.
+    var parametersJSON: String = "{\"type\":\"object\",\"properties\":{}}"
     var needsConfirmation: Bool = false
-    var run: @MainActor (AppStore, DouyinManager, String) -> String
+    /// Arguments come from the model tool call (or empty in local mode);
+    /// prompt is the original user text for local deterministic mode.
+    var run: @MainActor (AppStore, DouyinManager, String, [String: String]) -> String
+
+    var parametersSchema: [String: Any] {
+        (try? JSONSerialization.jsonObject(with: Data(parametersJSON.utf8))) as? [String: Any]
+            ?? ["type": "object", "properties": [String: Any]()]
+    }
 }
 
 enum AgentToolRegistry {
     @MainActor
     static let all: [AgentTool] = [
         AgentTool(id: "profile", title: "读取账号资料",
-                  keywords: ["账号", "资料", "我的抖音", "分析一下我", "分析我的账号"]) { _, douyin, _ in
+                  keywords: ["账号", "资料", "我的抖音", "分析一下我", "分析我的账号"]) { _, douyin, _, _ in
             guard douyin.isLoggedIn, let p = douyin.profile else {
                 return "尚未登录抖音或未同步到资料。请到「我的」用官方 OAuth 授权登录（需先在设置里填写开放平台 client_key/client_secret）。在登录前我不会编造账号数据。"
             }
@@ -28,7 +39,7 @@ enum AgentToolRegistry {
             return lines.joined(separator: "\n")
         },
         AgentTool(id: "works", title: "读取作品列表",
-                  keywords: ["作品", "视频列表", "最近十条", "最近的视频", "发布了什么"]) { store, _, _ in
+                  keywords: ["作品", "视频列表", "最近十条", "最近的视频", "发布了什么"]) { store, _, _, _ in
             let works = store.videos.filter { $0.source == .douyin }
             if works.isEmpty {
                 return "暂无已同步的抖音作品。登录并同步后（scope video.list），这里会列出真实作品；在那之前我不会用示例数据冒充你的作品。"
@@ -38,11 +49,11 @@ enum AgentToolRegistry {
             }.joined(separator: "\n")
         },
         AgentTool(id: "analyze", title: "作品数据分析",
-                  keywords: ["分析", "播放量", "为什么下降", "效果最好", "数据", "运营", "趋势"]) { store, _, _ in
+                  keywords: ["分析", "播放量", "为什么下降", "效果最好", "数据", "运营", "趋势"]) { store, _, _, _ in
             analyzeWorks(store: store)
         },
         AgentTool(id: "favorites", title: "整理收藏",
-                  keywords: ["收藏", "喜欢", "整理"]) { store, _, _ in
+                  keywords: ["收藏", "喜欢", "整理"]) { store, _, _, _ in
             let favs = store.videos.filter { store.favoriteIDs.contains($0.id) }
             let liked = store.videos.filter { store.likedIDs.contains($0.id) }
             if favs.isEmpty && liked.isEmpty {
@@ -60,7 +71,7 @@ enum AgentToolRegistry {
             return lines.joined(separator: "\n")
         },
         AgentTool(id: "local", title: "本地视频列表",
-                  keywords: ["本地", "素材", "导入"]) { store, _, _ in
+                  keywords: ["本地", "素材", "导入"]) { store, _, _, _ in
             let locals = store.videos.filter { $0.source == .local }
             if locals.isEmpty { return "本地还没有导入的视频。可以在首页点「+」发布入口，或在工具箱里导入。" }
             return locals.enumerated().map { i, v in
@@ -68,33 +79,33 @@ enum AgentToolRegistry {
             }.joined(separator: "\n")
         },
         AgentTool(id: "summary", title: "视频总结",
-                  keywords: ["总结", "蒸馏", "概括", "讲了什么"]) { store, _, prompt in
+                  keywords: ["总结", "蒸馏", "概括", "讲了什么"]) { store, _, prompt, _ in
             summarize(store: store, prompt: prompt)
         },
         AgentTool(id: "caption", title: "生成文案",
-                  keywords: ["文案", "标题", "脚本", "写一条"]) { _, _, prompt in
+                  keywords: ["文案", "标题", "脚本", "写一条"]) { _, _, prompt, args in
             "文案草稿（本地模板生成，接入模型后会更贴合你的主题）：\n"
-                + "「\(extractTopic(prompt))」\n"
+                + "「\(args["topic"] ?? extractTopic(prompt))」\n"
                 + "把日常过成值得记录的样子。#日常 #记录生活\n"
                 + "提示：在设置里配置模型 API Key 后，我会结合你的作品数据生成更个性化的文案。"
         },
         AgentTool(id: "commentDraft", title: "评论草稿", keywords: ["评论"],
-                  needsConfirmation: true) { store, _, prompt in
-            let text = "说得太对了，尤其是「\(extractTopic(prompt))」这一点，深有同感。"
+                  needsConfirmation: true) { store, _, prompt, args in
+            let text = args["text"] ?? "说得太对了，尤其是「\(extractTopic(prompt))」这一点，深有同感。"
             store.addDraft(Draft(kind: .comment, title: "评论草稿", body: text,
                                  note: "评论发布官方未开放，确认后保留为草稿，需在抖音 App 内手动发布。"))
             return "已生成评论草稿：「\(text)」\n评论发布官方未开放，我不会假装已发送；确认后草稿会保留，你可在抖音 App 内手动发布。"
         },
         AgentTool(id: "messageDraft", title: "私信草稿", keywords: ["私信", "回复他", "回复她", "发消息给"],
-                  needsConfirmation: true) { store, _, prompt in
-            let text = "你好，关于「\(extractTopic(prompt))」，我明天会处理，处理好第一时间告诉你。"
+                  needsConfirmation: true) { store, _, prompt, args in
+            let text = args["text"] ?? "你好，关于「\(extractTopic(prompt))」，我明天会处理，处理好第一时间告诉你。"
             store.addDraft(Draft(kind: .message, title: "私信草稿", body: text,
                                  note: "私信读写官方未开放，确认后保留为草稿，需在抖音 App 内手动发送。"))
             return "已生成私信草稿：「\(text)」\n私信官方未开放，我不会假装已发送；确认后草稿会保留。"
         },
         AgentTool(id: "publishDraft", title: "发布草稿", keywords: ["发布", "发视频", "投稿"],
-                  needsConfirmation: true) { store, _, prompt in
-            let title = extractTopic(prompt)
+                  needsConfirmation: true) { store, _, prompt, args in
+            let title = args["title"] ?? extractTopic(prompt)
             store.addDraft(Draft(kind: .publish, title: title.isEmpty ? "未命名作品" : title,
                                  body: "由 Agent 创建的发布草稿，可在发布页选择视频后补全。",
                                  tags: ["日常"],
@@ -102,7 +113,7 @@ enum AgentToolRegistry {
             return "已创建发布草稿《\(title)》。官方发布接口需 video.create.bind 能力审核，未开通前请在发布页导出后到抖音 App 手动发布；确认后草稿保留。"
         },
         AgentTool(id: "following", title: "关注数据",
-                  keywords: ["关注了谁", "关注列表", "粉丝"]) { _, douyin, _ in
+                  keywords: ["关注了谁", "关注列表", "粉丝"]) { _, douyin, _, _ in
             if let f = douyin.followingCount, let fans = douyin.fansCount {
                 return "已同步：关注 \(f) 人，粉丝 \(fans) 人（最近同步数据）。关注/粉丝明细列表需对应 scope 审核通过后才能拉取。"
             }
@@ -188,5 +199,64 @@ enum AgentToolRegistry {
         }
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: " 。，,、：:\"“”"))
         return trimmed.isEmpty ? "今天的日常" : String(trimmed.prefix(30))
+    }
+}
+
+
+extension AgentToolRegistry {
+    /// Tool metadata for model Tool Calling: description + parameter schema.
+    static func metadata(for id: String) -> (description: String, schemaJSON: String) {
+        switch id {
+        case "profile":
+            return ("读取当前已授权抖音账号的真实资料（昵称、简介、地区、关注/粉丝数、最近同步时间）。未登录时返回未登录说明，绝不编造。",
+                    "{\"type\":\"object\",\"properties\":{}}")
+        case "works":
+            return ("列出已同步的抖音授权作品及播放/点赞/评论/分享数据（官方离线统计）。",
+                    "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"返回条数，默认10\"}}}")
+        case "analyze":
+            return ("分析已同步作品的真实数据：总量、平均、互动率、最高/最低、近期趋势。无数据时如实说明。",
+                    "{\"type\":\"object\",\"properties\":{}}")
+        case "favorites":
+            return ("整理轻抖本地收藏与喜欢，按主题分组。注意这是本地数据，不是抖音侧收藏列表（官方未开放）。",
+                    "{\"type\":\"object\",\"properties\":{}}")
+        case "local":
+            return ("列出用户导入的本地视频素材。",
+                    "{\"type\":\"object\",\"properties\":{}}")
+        case "summary":
+            return ("基于标题/文案/标签/元数据结构化总结一个视频，不编造画面内容。",
+                    "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"视频标题关键词，可选\"}}}") 
+        case "caption":
+            return ("为给定主题生成一条视频文案草稿。",
+                    "{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\",\"description\":\"文案主题\"}},\"required\":[\"topic\"]}")
+        case "commentDraft":
+            return ("创建评论草稿（写操作，需用户确认；评论发布官方未开放，只保留草稿）。",
+                    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"评论内容\"}},\"required\":[\"text\"]}")
+        case "messageDraft":
+            return ("创建私信草稿（写操作，需用户确认；私信官方未开放，只保留草稿）。",
+                    "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"私信内容\"}},\"required\":[\"text\"]}")
+        case "publishDraft":
+            return ("创建发布草稿（写操作，需用户确认；官方发布需 video.create.bind 审核）。",
+                    "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"作品标题\"}},\"required\":[\"title\"]}")
+        case "following":
+            return ("读取已同步的关注/粉丝数量（无总数时为未知，不编造名单）。",
+                    "{\"type\":\"object\",\"properties\":{}}")
+        default:
+            return ("轻抖本地工具", "{\"type\":\"object\",\"properties\":{}}")
+        }
+    }
+
+    @MainActor
+    static func tool(id: String) -> AgentTool? { all.first(where: { $0.id == id }) }
+
+    /// Registry with model-facing metadata filled in.
+    @MainActor
+    static var describedTools: [AgentTool] {
+        all.map { tool in
+            var copy = tool
+            let meta = metadata(for: tool.id)
+            copy.toolDescription = meta.description
+            copy.parametersJSON = meta.schemaJSON
+            return copy
+        }
     }
 }

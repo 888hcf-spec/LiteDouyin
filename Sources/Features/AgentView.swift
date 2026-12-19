@@ -29,7 +29,7 @@ struct AgentView: View {
             VStack(spacing: 0) {
                 mascotHeader
                 chatList
-                if agent.pendingConfirmation != nil {
+                if agent.pendingAction != nil {
                     confirmationBar
                 }
                 composer
@@ -91,7 +91,7 @@ struct AgentView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text("我是小轻，你的视频运营 Agent。")
                                 .font(.headline)
-                            Text("我能读取已授权的抖音数据与本地库，帮你分析作品、整理收藏、生成文案与草稿。涉及发布/评论/私信的动作会先请你确认，官方未开放的功能我会如实说明。")
+                            Text("配置模型后我会用 Tool Calling 自主选工具、多步骤规划；没配置时用本地工具。涉及发布/评论/私信的动作会先请你确认，官方未开放的功能我会如实说明。")
                                 .font(.subheadline).foregroundStyle(.secondary)
                             ForEach(suggestions, id: \.self) { s in
                                 Button(s) { agent.send(s) }
@@ -132,8 +132,13 @@ struct AgentView: View {
     private var confirmationBar: some View {
         HStack(spacing: 10) {
             Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-            Text("该动作会影响账号或他人，确认后继续？")
-                .font(.subheadline)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("待确认动作").font(.subheadline.bold())
+                Text(agent.pendingAction?.summary ?? "")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                Text("确认后只执行这一个已保存的动作一次。")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
             Spacer()
             Button("取消") { agent.cancelPending() }
                 .buttonStyle(.bordered)
@@ -167,6 +172,11 @@ struct AgentView: View {
             }
             .accessibilityLabel("语音输入")
             if agent.isRunning {
+                Button { agent.isPaused ? agent.resumeRunning() : agent.pauseRunning() } label: {
+                    Image(systemName: agent.isPaused ? "play.fill" : "pause.fill")
+                        .foregroundStyle(.primary).padding(10).glassCircle()
+                }
+                .accessibilityLabel(agent.isPaused ? "恢复任务" : "暂停任务")
                 Button { agent.cancelRunning() } label: {
                     Image(systemName: "stop.fill")
                         .foregroundStyle(.white).padding(11)

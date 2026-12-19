@@ -4,6 +4,14 @@ import SwiftUI
 /// `.glassEffect` / `GlassEffectContainer` APIs; on iOS 17–25 they fall
 /// back to system materials. Glass is reserved for navigation, status
 /// capsules and floating controls so text stays readable.
+///
+/// 回退路径（iOS 17–25）用左上高光渐变描边模拟玻璃边缘反光；
+/// iOS 26+ 的 glassEffect 自带高光，不再叠加。
+private func glassHighlightStroke() -> LinearGradient {
+    LinearGradient(colors: [Color.white.opacity(0.35), Color.primary.opacity(0.08)],
+                   startPoint: .topLeading, endPoint: .bottomTrailing)
+}
+
 struct GlassCapsuleModifier: ViewModifier {
     var tint: Color? = nil
     func body(content: Content) -> some View {
@@ -16,7 +24,7 @@ struct GlassCapsuleModifier: ViewModifier {
         } else {
             content
                 .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .overlay(Capsule().strokeBorder(glassHighlightStroke(), lineWidth: 0.75))
         }
     }
 }
@@ -28,7 +36,7 @@ struct GlassCircleModifier: ViewModifier {
         } else {
             content
                 .background(.ultraThinMaterial, in: Circle())
-                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                .overlay(Circle().strokeBorder(glassHighlightStroke(), lineWidth: 0.75))
         }
     }
 }
@@ -42,7 +50,7 @@ struct GlassRoundedModifier: ViewModifier {
             content
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+                    .strokeBorder(glassHighlightStroke(), lineWidth: 0.75))
         }
     }
 }

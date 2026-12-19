@@ -101,12 +101,11 @@ struct ProfileView: View {
                      ? douyin.profile!.signature
                      : (douyin.isLoggedIn ? "已授权，资料同步中…" : "官方 OAuth 登录后显示真实资料"))
                     .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                if douyin.isLoggedIn {
-                    Label(douyin.tokenExpired ? "授权可能已过期，请重新授权" : "抖音已授权",
-                          systemImage: douyin.tokenExpired ? "exclamationmark.circle" : "checkmark.seal.fill")
-                        .font(.caption)
-                        .foregroundStyle(douyin.tokenExpired ? .orange : .green)
-                }
+                Label(douyin.loginState.label,
+                      systemImage: douyin.loginState == .loggedIn
+                        ? "checkmark.seal.fill" : "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(douyin.loginState == .loggedIn ? .green : .orange)
             }
             Spacer()
         }
@@ -115,8 +114,8 @@ struct ProfileView: View {
 
     private var statsRow: some View {
         HStack(spacing: 0) {
-            statItem(value: douyin.followingCount.map(String.init) ?? "—", label: "关注")
-            statItem(value: douyin.fansCount.map(String.init) ?? "—", label: "粉丝")
+            statItem(value: douyin.followingCount.map(String.init) ?? "未知", label: "关注")
+            statItem(value: douyin.fansCount.map(String.init) ?? "未知", label: "粉丝")
             statItem(value: "\(works.count)", label: "作品")
             statItem(value: Format.compactNumber(works.reduce(0) { $0 + $1.likeCount }), label: "获赞")
         }
@@ -144,9 +143,11 @@ struct ProfileView: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(douyin.isSyncing)
                 Button("退出", role: .destructive) {
-                    douyin.logout()
-                    store.replaceDouyinVideos([])
-                    store.notify(title: "已退出抖音授权", body: "本地凭证已清除，授权作品缓存已移除。")
+                    let namespace = douyin.openID
+                    douyin.logout(clearAccountData: true)
+                    if !namespace.isEmpty { store.clearAccountData(namespace: namespace) }
+                    store.switchAccount(namespace: "guest")
+                    store.notify(title: "已退出抖音授权", body: "本地凭证与该账号本地数据已清除。")
                 }
                 .buttonStyle(.bordered)
             } else {

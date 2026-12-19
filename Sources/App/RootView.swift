@@ -5,6 +5,7 @@ import UIKit
 /// as a floating glass button so the tab bar stays minimal.
 struct RootView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var douyin: DouyinManager
 
     var body: some View {
         TabView(selection: $store.selectedTab) {
@@ -22,6 +23,16 @@ struct RootView: View {
                 .tag(3)
                 .badge(store.unreadCount)
         }
+        .onAppear { syncAccountNamespace() }
+        .onChange(of: douyin.openID) { _, _ in syncAccountNamespace() }
+        .onChange(of: douyin.loginState) { _, _ in syncAccountNamespace() }
+    }
+
+    /// Local data isolation: logged-in account data lives in its own
+    /// namespace file; logged out uses the guest namespace.
+    private func syncAccountNamespace() {
+        let target = douyin.isLoggedIn && !douyin.openID.isEmpty ? douyin.openID : "guest"
+        store.switchAccount(namespace: target)
     }
 }
 

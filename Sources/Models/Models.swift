@@ -93,10 +93,11 @@ struct ChatMessage: Identifiable, Codable, Hashable {
 
 struct AgentTaskRecord: Identifiable, Codable, Hashable {
     enum Status: String, Codable {
-        case running, waitingConfirmation, succeeded, failed, cancelled
+        case running, paused, waitingConfirmation, succeeded, failed, cancelled
         var label: String {
             switch self {
             case .running: return "执行中"
+            case .paused: return "已暂停"
             case .waitingConfirmation: return "等待确认"
             case .succeeded: return "已完成"
             case .failed: return "失败"
@@ -104,10 +105,31 @@ struct AgentTaskRecord: Identifiable, Codable, Hashable {
             }
         }
     }
+    /// Unique task ID.
     var id: String = UUID().uuidString
+    /// Idempotency key for this execution attempt; a retry gets a new one,
+    /// a confirmation replay reuses the saved PendingAction instead.
+    var executionID: String = UUID().uuidString
+    /// Generation token: callbacks from an older generation must not write
+    /// state over a newer task (cancel race protection).
+    var generation: Int = 0
     var prompt: String
     var steps: [String] = []
     var status: Status = .running
+    var createdAt: Date = Date()
+}
+
+/// A write action awaiting explicit user confirmation. Saved once with a
+/// unique actionID; confirming executes exactly this saved action exactly
+/// once (status flips to consumed), never re-runs the whole prompt.
+struct PendingAction: Identifiable, Codable, Hashable {
+    enum Status: String, Codable { case pending, consumed, cancelled }
+    var id: String = UUID().uuidString
+    var taskID: String = ""
+    var toolName: String
+    var argumentsJSON: String = "{}"
+    var summary: String = ""
+    var status: Status = .pending
     var createdAt: Date = Date()
 }
 
@@ -202,5 +224,36 @@ enum Format {
         f.locale = Locale(identifier: "zh_CN")
         f.dateFormat = "yyyy-MM-dd HH:mm"
         return f.string(from: date)
+    }
+}
+
+
+extension AgentTaskRecord {
+    enum CodingKeys: String, CodingKey {
+        case id, executionID, generation, prompt, steps, status, createdAt
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        executionID = try c.decodeIfPresent(String.self, forKey: .executionID) ?? UUID().uuidString
+        generation = try c.decodeIfPresent(Int.self, forKey: .generation) ?? 0
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        steps = try c.decodeIfPresent([String].self, forKey: .steps) ?? []
+        status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .running
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+    }
+}
+
+
+extension AgentTaskRecord {
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(executionID, forKey: .executionID)
+        try c.encode(generation, forKey: .generation)
+        try c.encode(prompt, forKey: .prompt)
+        try c.encode(steps, forKey: .steps)
+        try c.encode(status, forKey: .status)
+        try c.encode(createdAt, forKey: .createdAt)
     }
 }

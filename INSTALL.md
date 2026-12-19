@@ -4,7 +4,7 @@
 
 ## 步骤
 
-1. 打开 GitHub Release 页面，下载最新版 `LiteDouyin-v1.0.0-unsigned.ipa`（以及可选的 `.sha256` 校验文件）。
+1. 打开 GitHub Release 页面，下载最新版 `LiteDouyin-v<版本号>-unsigned.ipa`（以及可选的 `.sha256` 校验文件）。
 2. 在 iPhone 上打开「全能签」，导入下载的 IPA。
 3. 选择你的 Apple ID 证书签名（免费 Apple ID 即可；免费签名通常 7 天有效，到期后在全能签里重新签名即可，数据一般保留）。
 4. 签名完成后安装，回到桌面打开「轻抖」。
