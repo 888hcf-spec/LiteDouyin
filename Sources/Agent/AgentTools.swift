@@ -183,7 +183,7 @@ enum AgentToolRegistry {
 
     static func extractTopic(_ prompt: String) -> String {
         var text = prompt
-        for prefix in ["帮我", "请", "生成", "写一条", "写一个", "发布这个视频，标题是", "标题是", "关于"] {
+        for prefix in ["帮我", "请", "生成", "写一条", "写一个", "一条", "一个", "发布这个视频，标题是", "标题是", "关于"] {
             text = text.replacingOccurrences(of: prefix, with: "")
         }
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: " 。，,、：:\"“”"))

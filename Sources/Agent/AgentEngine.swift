@@ -26,7 +26,7 @@ self.douyin = douyin
 
 func send(_ rawPrompt: String) {
 let prompt = rawPrompt.trimmingCharacters(in:.whitespacesAndNewlines)
-guard!prompt.isEmpty,!isRunning else { return}
+guard !prompt.isEmpty, !isRunning else { return}
 lastPrompt = prompt
 store.chatMessages.append(ChatMessage(role:.user, text: prompt))
 store.save()
@@ -41,7 +41,7 @@ run(prompt: prompt, confirmed: true, appendUserMessage: false)
 
 func cancelPending() {
 pendingConfirmation = nil
-state =.idle
+state = .idle
 statusText = "已取消，草稿已保留"
 store.chatMessages.append(ChatMessage(role:.assistant,
 text: "已取消执行。刚才生成的草稿已保留在草稿箱，可随时查看或删除。"))
@@ -51,19 +51,19 @@ store.save()
 func cancelRunning() {
 currentTask?.cancel()
 isRunning = false
-state =.idle
+state = .idle
 statusText = "已取消"
 }
 
 func retryLast() {
-guard!lastPrompt.isEmpty,!isRunning else { return}
+guard !lastPrompt.isEmpty, !isRunning else { return}
 run(prompt: lastPrompt, confirmed: false, appendUserMessage: false)
 }
 
 private func run(prompt: String, confirmed: Bool, appendUserMessage: Bool = true) {
 _ = appendUserMessage
 isRunning = true
-state =.thinking
+state = .thinking
 statusText = "正在思考"
 lastError = ""
 
@@ -97,8 +97,8 @@ if tools.isEmpty {
 step("未匹配到本地工具，直接对话")
 }
 for tool in tools {
-if Task.isCancelled { finish(.cancelled); self.state =.idle; self.statusText = "已取消"; return}
-self.state =.working
+if Task.isCancelled { finish(.cancelled); self.state = .idle; self.statusText = "已取消"; return}
+self.state = .working
 self.statusText = "正在执行：\(tool.title)"
 step("调用工具「\(tool.title)」")
 let result = tool.run(self.store, self.douyin, prompt)
@@ -109,8 +109,8 @@ step("工具「\(tool.title)」完成")
 // 2) Confirmation gate for write actions
 let needsConfirm = tools.contains(where: { $0.needsConfirmation})
 || AgentToolRegistry.needsConfirmation(prompt: prompt)
-if needsConfirm &&!confirmed {
-self.state =.waiting
+if needsConfirm && !confirmed {
+self.state = .waiting
 self.statusText = "正在等待确认"
 self.pendingConfirmation = prompt
 record.status =.waitingConfirmation
@@ -126,9 +126,9 @@ return
 
 // 3) Model synthesis (or deterministic local answer)
 let config = self.store.selectedModel
-let hasKey =!AgentProviderClient.apiKey(for: config).isEmpty
+let hasKey = !AgentProviderClient.apiKey(for: config).isEmpty
 if hasKey {
-self.state =.thinking
+self.state = .thinking
 self.statusText = "正在生成回复（\(config.provider.rawValue)）"
 step("调用模型 \(config.provider.rawValue) / \(config.model)")
 let system = """
@@ -156,15 +156,15 @@ assistantIndex = self.store.chatMessages.count - 1
 // Let queued delta updates land before saving.
 try? await Task.sleep(nanoseconds: 150_000_000)
 self.store.save()
-self.state =.success
+self.state = .success
 self.statusText = "任务已完成"
 step("模型回复完成")
 finish(.succeeded)
 } catch {
 if Task.isCancelled {
-finish(.cancelled); self.state =.idle; self.statusText = "已取消"; return
+finish(.cancelled); self.state = .idle; self.statusText = "已取消"; return
 }
-self.state =.failure
+self.state = .failure
 self.statusText = "任务执行失败"
 self.lastError = error.localizedDescription
 let fallback = toolResults.isEmpty
@@ -188,7 +188,7 @@ answer = toolResults.joined(separator: "\n\n")
 }
 self.store.chatMessages.append(ChatMessage(role:.assistant, text: answer))
 self.store.save()
-self.state =.success
+self.state = .success
 self.statusText = "任务已完成"
 step("本地工具回复完成")
 finish(.succeeded)

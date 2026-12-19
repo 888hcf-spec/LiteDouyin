@@ -125,7 +125,7 @@ struct ToolboxView: View {
         defer { isWorking = false }
         if let out = await VideoExporter.export(source: source, preset: preset, fileExtension: ext) {
             exportedURL = out
-            let size = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? NSNumber)??.intValue ?? 0
+            let size = (try? FileManager.default.attributesOfItem(atPath: out.path)[.size] as? NSNumber)?.intValue ?? 0
             status = "\(label)：\(out.lastPathComponent)（\(ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file))）"
             store.notify(title: "工具箱导出完成", body: status)
         } else {

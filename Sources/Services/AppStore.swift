@@ -38,13 +38,13 @@ final class AppStore: ObservableObject {
 
     // MARK: - Paths
 
-    static var documentsURL: URL {
+    nonisolated static var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
-    static var videosURL: URL { documentsURL.appendingPathComponent("Videos", isDirectory: true) }
-    static var coversURL: URL { documentsURL.appendingPathComponent("Covers", isDirectory: true) }
-    static var exportsURL: URL { documentsURL.appendingPathComponent("Exports", isDirectory: true) }
-    private static var dataURL: URL { documentsURL.appendingPathComponent("litedouyin-data.json") }
+    nonisolated static var videosURL: URL { documentsURL.appendingPathComponent("Videos", isDirectory: true) }
+    nonisolated static var coversURL: URL { documentsURL.appendingPathComponent("Covers", isDirectory: true) }
+    nonisolated static var exportsURL: URL { documentsURL.appendingPathComponent("Exports", isDirectory: true) }
+    private nonisolated static var dataURL: URL { documentsURL.appendingPathComponent("litedouyin-data.json") }
 
     func localFileURL(for video: VideoItem) -> URL? {
         guard !video.localFileName.isEmpty else { return nil }
@@ -124,7 +124,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    static func sampleVideos() -> [VideoItem] {
+    nonisolated static func sampleVideos() -> [VideoItem] {
         [
             VideoItem(id: "sample-bipbop-16x9", title: "示例源 · Apple 公开测试流（可删除）",
                       author: "Apple HLS 示例", caption: "这是用于验证播放器的公开测试流，不是抖音推荐内容。删除后不再出现。",
