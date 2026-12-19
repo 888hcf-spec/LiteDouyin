@@ -74,14 +74,14 @@ store.save()
 
 currentTask = Task { @MainActor [weak self] in
 guard let self else { return}
-func step(_ text: String) {
+@MainActor func step(_ text: String) {
 record.steps.append(text)
 if let i = self.store.agentTasks.firstIndex(where: { $0.id == recordID}) {
 self.store.agentTasks[i] = record
 self.store.save()
 }
 }
-func finish(_ status: AgentTaskRecord.Status) {
+@MainActor func finish(_ status: AgentTaskRecord.Status) {
 record.status = status
 if let i = self.store.agentTasks.firstIndex(where: { $0.id == recordID}) {
 self.store.agentTasks[i] = record
