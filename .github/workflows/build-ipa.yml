@@ -368,8 +368,10 @@ jobs:
             echo "::error::tag $TAG 与 MARKETING_VERSION $VERSION 不一致，应为 v${VERSION}；拒绝发布。"
             exit 1
           fi
-          IPA_PATH="release-assets/$IPA_NAME"
-          SHA_PATH="release-assets/$SHA_NAME"
+          echo "release-assets 内容："
+          find release-assets -type f | sort
+          IPA_PATH="$(find release-assets -type f -name "$IPA_NAME" | head -n 1)"
+          SHA_PATH="$(find release-assets -type f -name "$SHA_NAME" | head -n 1)"
           for required in "$IPA_PATH" "$SHA_PATH" "INSTALL.md"; do
             if [ ! -f "$required" ]; then
               echo "::error::发布所需文件缺失：$required"
@@ -378,7 +380,7 @@ jobs:
           done
           ASSETS=("$IPA_PATH" "$SHA_PATH" "INSTALL.md")
           shopt -s nullglob
-          for image in release-assets/*.png; do
+          for image in $(find release-assets -type f -name "*.png" | sort); do
             ASSETS+=("$image")
           done
           shopt -u nullglob
