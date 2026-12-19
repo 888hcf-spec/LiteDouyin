@@ -72,7 +72,7 @@ store.agentTasks.append(record)
 let recordID = record.id
 store.save()
 
-currentTask = Task { [weak self] in
+currentTask = Task { @MainActor [weak self] in
 guard let self else { return}
 func step(_ text: String) {
 record.steps.append(text)
