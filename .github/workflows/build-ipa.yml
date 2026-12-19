@@ -43,10 +43,10 @@ jobs:
       - name: Validate manual release request
         env:
           EVENT_NAME: ${{ github.event_name }}
-          RELEASE_INPUT: ${{ inputs.release }}
+          RELEASE_INPUT: ${{ inputs.release || 'false' }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$RELEASE_INPUT" = "true" ]; then
+          if [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${RELEASE_INPUT:-false}" = "true" ]; then
             case "$GITHUB_REF" in
               refs/tags/v*)
                 echo "手动发布已确认，运行 ref 是 tag：$GITHUB_REF"
@@ -57,7 +57,7 @@ jobs:
                 ;;
             esac
           else
-            echo "本次运行不发布 Release（event=$EVENT_NAME, ref=$GITHUB_REF），仅构建、测试并上传 artifact。"
+            echo "本次运行不发布 Release（event=${EVENT_NAME:-unknown}, ref=${GITHUB_REF:-unknown}），仅构建、测试并上传 artifact。"
           fi
 
       - name: Select Xcode 26
