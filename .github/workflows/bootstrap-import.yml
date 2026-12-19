@@ -1,0 +1,67 @@
+name: Bootstrap import source (temporary)
+
+on:
+  push:
+    branches: [main]
+    paths: ['litedouyin-src.zip']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bootstrap-import
+  cancel-in-progress: false
+
+jobs:
+  import:
+    name: Import litedouyin-src.zip into repo
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Unpack source zip and commit (excluding .github)
+        run: |
+          set -euo pipefail
+          if [ ! -f litedouyin-src.zip ]; then
+            echo "::error::仓库根目录没有 litedouyin-src.zip，无法入库。"
+            exit 1
+          fi
+          IMPORT_DIR="$(mktemp -d)"
+          unzip -q litedouyin-src.zip -d "$IMPORT_DIR"
+          SRC_ROOT=""
+          if [ -f "$IMPORT_DIR/project.yml" ]; then
+            SRC_ROOT="$IMPORT_DIR"
+          else
+            CANDIDATES="$(find "$IMPORT_DIR" -mindepth 2 -maxdepth 2 -name project.yml -print)"
+            COUNT="$(printf '%s\n' "$CANDIDATES" | grep -c . || true)"
+            if [ "$COUNT" = "1" ]; then
+              SRC_ROOT="$(dirname "$CANDIDATES")"
+            fi
+          fi
+          if [ -z "$SRC_ROOT" ]; then
+            echo "::error::zip 结构不符合约定：根目录或唯一顶层目录内应含 project.yml。"
+            find "$IMPORT_DIR" -maxdepth 2 -print | head -n 100
+            exit 1
+          fi
+          echo "Source root: $SRC_ROOT"
+          rsync -a --checksum --delete \
+            --exclude '.git/' \
+            --exclude '.github/' \
+            --exclude 'litedouyin-src.zip' \
+            "$SRC_ROOT"/ ./
+          git checkout HEAD -- .github
+          rm -f litedouyin-src.zip
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- . ':!.github'
+          if git diff --cached --quiet; then
+            echo "源码与仓库现状无差异，无需提交。"
+            exit 0
+          fi
+          git status --short
+          git commit -m "Import LiteDouyin v1.1.0 source [skip ci]"
+          git push origin HEAD:main
