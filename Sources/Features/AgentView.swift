@@ -6,6 +6,14 @@ import UniformTypeIdentifiers
 
 /// Agent page: mascot on top center, liquid-glass status capsule, chat
 /// stream, composer with attachment + voice, and task execution records.
+///
+/// Keyboard rules: focus is only ever gained by tapping the text field.
+/// Nothing auto-focuses on appear / on change, focus is never persisted,
+/// and there are three explicit ways to dismiss: the keyboard toolbar
+/// button, the chevron button in the composer, and tapping the chat area
+/// (plus interactive scroll dismissal). Sending is only triggered by the
+/// send button with non-empty text; suggestions and attachments only fill
+/// the composer for review.
 struct AgentView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var agent: AgentEngine
@@ -15,6 +23,13 @@ struct AgentView: View {
     @State private var photoItem: PhotosPickerItem?
     @StateObject private var speech = SpeechInput()
     @State private var speechNote = ""
+    /// Composer focus. Deliberately not persisted and never set to true
+    /// programmatically, so a cold start (or returning to this tab) never
+    /// pops the keyboard.
+    @FocusState private var inputFocused: Bool
+    /// Floating mascot center; nil means "default safe position".
+    @State private var mascotPoint: CGPoint?
+    @State private var mascotDragStart: CGPoint?
 
     private let suggestions = [
         "分析我最近十条作品的数据",
@@ -34,13 +49,28 @@ struct AgentView: View {
                 }
                 composer
             }
+            // Floating mascot lives in an overlay above the chat stream,
+            // but MascotPlacement bounds keep it out of the navigation
+            // bar, the composer and the tab bar, so it can never cover
+            // the send / suggestion / confirmation controls. It is not
+            // rendered at all while the task-records sheet is open.
+            .overlay {
+                if !showTasks {
+                    floatingMascot
+                }
+            }
             .navigationTitle("Agent")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.visible, for: .tabBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showTasks = true } label: {
                         Label("任务记录", systemImage: "list.bullet.rectangle")
                     }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") { inputFocused = false }
                 }
             }
             .sheet(isPresented: $showTasks) { TaskRecordsView() }
@@ -48,6 +78,35 @@ struct AgentView: View {
                 guard let item else { return }
                 Task { await handleAttachment(item) }
             }
+            .onChange(of: showTasks) { _, shown in
+                if shown { inputFocused = false }
+            }
+            .onAppear {
+                // Returning to this tab restores the mascot to its
+                // default safe position; focus is left untouched (false).
+                mascotPoint = nil
+                mascotDragStart = nil
+            }
+            .onDisappear {
+                // Tab switch / page leave: drop the keyboard and reset
+                // the floating mascot so it cannot reappear mid-screen.
+                inputFocused = false
+                mascotPoint = nil
+                mascotDragStart = nil
+            }
+        }
+    }
+
+    /// Status dot colour follows the real engine state: idle grey,
+    /// thinking/working (running) blue, waiting orange, success green,
+    /// failure red.
+    private var statusDotColor: Color {
+        switch agent.state {
+        case .idle: return .gray
+        case .thinking, .working: return .blue
+        case .waiting: return .orange
+        case .success: return .green
+        case .failure: return .red
         }
     }
 
@@ -55,18 +114,22 @@ struct AgentView: View {
         VStack(spacing: 8) {
             MascotView(state: agent.state, size: 92)
             HStack(spacing: 7) {
+                Circle().fill(statusDotColor)
+                    .frame(width: 8, height: 8)
                 if agent.isRunning {
                     ProgressView().controlSize(.small)
-                } else {
-                    Circle().fill(agent.state == .failure ? Color.orange : Color.green)
-                        .frame(width: 8, height: 8)
                 }
                 Text(agent.statusText).font(.subheadline.weight(.medium))
-                Text("· \(store.selectedModel.provider.rawValue)")
+                    .lineLimit(1)
+                // Real model status from the engine (actual model in use,
+                // or local-template mode); never a permanent provider name.
+                Text("· \(agent.modelStatusText)")
                     .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .glassCapsule()
+            .padding(.horizontal, 16)
             if !agent.lastError.isEmpty {
                 HStack(spacing: 8) {
                     Text(agent.lastError).font(.caption).foregroundStyle(.orange)
@@ -77,10 +140,68 @@ struct AgentView: View {
             }
             if !speechNote.isEmpty {
                 Text(speechNote).font(.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
             }
         }
         .padding(.top, 6).padding(.bottom, 8)
+    }
+
+    /// Draggable floating mascot (56pt). A single DragGesture with
+    /// minimumDistance 0 distinguishes tap from drag by translation:
+    /// under 8pt is a tap and only shows the status note (never sends);
+    /// beyond that it drags, clamped to the safe bounds, and snaps to
+    /// the nearest safe edge with a spring on release.
+    private var floatingMascot: some View {
+        GeometryReader { geo in
+            let size: CGFloat = 56
+            let bottomReserved = agent.pendingAction != nil
+                ? MascotPlacement.bottomReservedHeight + 84
+                : MascotPlacement.bottomReservedHeight
+            let current = MascotPlacement.clamp(
+                point: mascotPoint ?? MascotPlacement.defaultPosition(
+                    size: size, container: geo.size, safeInsets: geo.safeAreaInsets,
+                    bottomReserved: bottomReserved),
+                size: size, container: geo.size, safeInsets: geo.safeAreaInsets,
+                bottomReserved: bottomReserved)
+            MascotView(state: agent.state, size: size)
+                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                .position(current)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            if mascotDragStart == nil { mascotDragStart = current }
+                            guard let start = mascotDragStart else { return }
+                            mascotPoint = MascotPlacement.clamp(
+                                point: CGPoint(x: start.x + value.translation.width,
+                                               y: start.y + value.translation.height),
+                                size: size, container: geo.size,
+                                safeInsets: geo.safeAreaInsets,
+                                bottomReserved: bottomReserved)
+                        }
+                        .onEnded { value in
+                            let start = mascotDragStart ?? current
+                            mascotDragStart = nil
+                            let distance = hypot(value.translation.width,
+                                                 value.translation.height)
+                            if distance < 8 {
+                                // Tap: status hint only, never agent.send.
+                                mascotPoint = start
+                                speechNote = agent.statusText
+                            } else {
+                                withAnimation(.spring(response: 0.35,
+                                                      dampingFraction: 0.8)) {
+                                    mascotPoint = MascotPlacement.snap(
+                                        point: mascotPoint ?? current,
+                                        size: size, container: geo.size,
+                                        safeInsets: geo.safeAreaInsets,
+                                        bottomReserved: bottomReserved)
+                                }
+                            }
+                        }
+                )
+                .accessibilityHint("可拖动，点击查看当前状态")
+        }
     }
 
     private var chatList: some View {
@@ -94,11 +215,19 @@ struct AgentView: View {
                             Text("配置模型后我会用 Tool Calling 自主选工具、多步骤规划；没配置时用本地工具。涉及发布/评论/私信的动作会先请你确认，官方未开放的功能我会如实说明。")
                                 .font(.subheadline).foregroundStyle(.secondary)
                             ForEach(suggestions, id: \.self) { s in
-                                Button(s) { agent.send(s) }
-                                    .font(.subheadline)
-                                    .padding(.horizontal, 12).padding(.vertical, 8)
-                                    .glassCapsule()
-                                    .foregroundStyle(.primary)
+                                // Suggestions only fill the composer for
+                                // review; sending happens solely via the
+                                // send button, so a stray tap here (e.g.
+                                // while the keyboard shifts layout) can
+                                // never dispatch a task.
+                                Button(s) {
+                                    input = s
+                                    speechNote = "已填入输入框，确认后点发送。"
+                                }
+                                .font(.subheadline)
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .glassCapsule()
+                                .foregroundStyle(.primary)
                             }
                         }
                         .padding(16)
@@ -121,6 +250,11 @@ struct AgentView: View {
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
             }
+            .scrollDismissesKeyboard(.interactively)
+            // Tapping blank chat area dismisses the keyboard. Simultaneous
+            // so buttons / links / text selection keep working; the tap
+            // only resigns focus and triggers nothing else.
+            .simultaneousGesture(TapGesture().onEnded { inputFocused = false })
             .onChange(of: store.chatMessages.count) { _, _ in
                 if let last = store.chatMessages.last {
                     withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
@@ -160,8 +294,18 @@ struct AgentView: View {
             .accessibilityLabel("添加附件")
             TextField("和 小轻 说点什么…", text: $input, axis: .vertical)
                 .lineLimit(1...4)
+                .focused($inputFocused)
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .glassRounded(radius: 22)
+            if inputFocused {
+                Button { inputFocused = false } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.headline).padding(10).glassCircle()
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("收起键盘")
+                .transition(.opacity)
+            }
             Button {
                 toggleSpeech()
             } label: {
@@ -185,7 +329,12 @@ struct AgentView: View {
                 .accessibilityLabel("停止任务")
             } else {
                 Button {
-                    let text = input
+                    // The one and only send path: explicit tap on the
+                    // send button with non-empty text. Focus is left as
+                    // is (keyboard stays up for follow-ups) and is never
+                    // programmatically re-gained after sending.
+                    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return }
                     input = ""
                     agent.send(text)
                 } label: {
@@ -200,6 +349,7 @@ struct AgentView: View {
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
+        .animation(.easeInOut(duration: 0.2), value: inputFocused)
     }
 
     private func toggleSpeech() {
@@ -217,19 +367,30 @@ struct AgentView: View {
     private func handleAttachment(_ item: PhotosPickerItem) async {
         if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
             if let video = await store.importLocalVideo(from: movie.url, title: "Agent 附件视频") {
-                agent.send("帮我总结这个视频：\(video.title)")
+                input = "帮我总结这个视频：\(video.title)"
+                speechNote = "附件视频已导入并填入输入框，确认后点发送。"
+            } else {
+                speechNote = "附件视频导入失败，未发送任何任务。"
             }
         } else {
-            speechNote = "已收到附件。图片理解需要模型支持视觉；你可以描述图片内容，我来帮你生成文案。"
+            // Image path is honest about its limits: no visual analysis
+            // happens, the request degrades to the local template, and
+            // the user supplies the description themselves.
+            speechNote = "已收到图片附件。当前未做视觉分析（图片内容不会被模型读取），将按本地模板降级处理；请在输入框补充图片描述，确认后再点发送。"
             input = "帮我根据这张图生成一条视频文案："
         }
         photoItem = nil
     }
 }
 
+/// Task execution records: original request, the model actually used (or
+/// an explicit local-template note), and per-step records with honest
+/// status icons. Legacy records without stepRecords show their old step
+/// strings with grey dots — never a green check they did not earn.
 struct TaskRecordsView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
+
     var body: some View {
         NavigationStack {
             List {
@@ -238,22 +399,7 @@ struct TaskRecordsView: View {
                         .foregroundStyle(.secondary)
                 }
                 ForEach(store.agentTasks.reversed()) { task in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Text(task.prompt).font(.subheadline.bold()).lineLimit(2)
-                            Spacer()
-                            Text(task.status.label).font(.caption.bold())
-                                .foregroundStyle(task.status == .succeeded ? .green
-                                                 : task.status == .failed ? .orange : .secondary)
-                        }
-                        ForEach(Array(task.steps.enumerated()), id: \.offset) { _, step in
-                            Label(step, systemImage: "checkmark.circle")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text(Format.date(task.createdAt)).font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 2)
+                    taskRow(task)
                 }
             }
             .navigationTitle("任务执行记录")
@@ -263,6 +409,199 @@ struct TaskRecordsView: View {
                 }
             }
         }
+    }
+
+    @ViewBuilder
+    private func taskRow(_ task: AgentTaskRecord) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("原始请求").font(.caption2).foregroundStyle(.secondary)
+                    Text(task.prompt).font(.subheadline.bold())
+                }
+                Spacer()
+                Text(task.status.label).font(.caption.bold())
+                    .foregroundStyle(statusColor(String(describing: task.status)))
+            }
+            modelLine(task)
+            if !task.stepRecords.isEmpty {
+                ForEach(Array(task.stepRecords.enumerated()), id: \.offset) { _, step in
+                    stepRow(step)
+                }
+            } else if !task.steps.isEmpty {
+                Text("旧版记录（无逐步状态）")
+                    .font(.caption2).foregroundStyle(.secondary)
+                ForEach(Array(task.steps.enumerated()), id: \.offset) { _, step in
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "circle.fill")
+                            .font(.system(size: 6)).foregroundStyle(.gray)
+                            .padding(.top, 4)
+                        Text(step).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                Text("暂无步骤记录").font(.caption).foregroundStyle(.secondary)
+            }
+            Text(Format.date(task.createdAt)).font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func modelLine(_ task: AgentTaskRecord) -> some View {
+        if task.usedModel {
+            let model = nonEmptyText(task.modelName)
+            HStack(spacing: 6) {
+                Label(model.isEmpty ? "模型：未知模型" : "模型：\(model)",
+                      systemImage: "cpu")
+                    .font(.caption).foregroundStyle(.secondary)
+                if task.usedLocalTemplate {
+                    badge("含本地模板降级", color: .orange)
+                }
+            }
+        } else {
+            Label("本地模板 · 未调用 AI 模型", systemImage: "doc.text")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func stepRow(_ step: AgentStepRecord) -> some View {
+        let key = String(describing: step.status)
+        let title = nonEmptyText(step.title)
+        let toolID = nonEmptyText(step.toolID)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: statusIcon(key))
+                    .font(.caption).foregroundStyle(statusColor(key))
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(title.isEmpty ? toolID : title)
+                            .font(.caption.weight(.medium))
+                        Text(statusLabel(key)).font(.caption2.bold())
+                            .foregroundStyle(statusColor(key))
+                    }
+                    if !toolID.isEmpty && toolID != title {
+                        Text("工具：\(toolID)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Text(timeRange(step)).font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            let summary = nonEmptyText(step.resultSummary)
+            if !summary.isEmpty {
+                Text(summary).font(.caption).foregroundStyle(.secondary)
+                    .padding(.leading, 20)
+            }
+            let badges = stepBadges(step)
+            if !badges.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(badges, id: \.self) { text in
+                        badge(text, color: text == "示例数据" ? .orange : .gray)
+                    }
+                }
+                .padding(.leading, 20)
+            }
+            let error = nonEmptyText(step.errorMessage)
+            if !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(.red)
+                    .padding(.leading, 20)
+            }
+        }
+    }
+
+    private func stepBadges(_ step: AgentStepRecord) -> [String] {
+        var badges: [String] = []
+        if step.usedDemoData { badges.append("示例数据") }
+        if step.usedLocalTemplate { badges.append("本地模板") }
+        if step.usedModel {
+            let model = nonEmptyText(step.modelName)
+            badges.append(model.isEmpty ? "AI 模型" : model)
+        }
+        return badges
+    }
+
+    private func badge(_ text: String, color: Color) -> some View {
+        Text(text).font(.caption2.weight(.medium))
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(color.opacity(0.15), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func timeRange(_ step: AgentStepRecord) -> String {
+        let start = timeText(step.startedAt)
+        let finish = timeText(step.finishedAt)
+        if finish.isEmpty || finish == start { return start }
+        return "\(start)–\(finish)"
+    }
+
+    // Status presentation keyed by the status case name, so task-level
+    // and step-level statuses share one honest mapping:
+    // succeeded green check, degraded orange, noData grey, failed red,
+    // awaiting confirmation orange, running blue.
+    private func statusIcon(_ key: String) -> String {
+        switch key {
+        case "succeeded": return "checkmark.circle.fill"
+        case "degraded": return "exclamationmark.triangle.fill"
+        case "noData": return "minus.circle.fill"
+        case "failed": return "xmark.circle.fill"
+        case "awaitingConfirmation", "waitingConfirmation", "waiting":
+            return "hand.raised.fill"
+        case "running": return "circle.dotted"
+        case "paused": return "pause.circle.fill"
+        case "cancelled": return "slash.circle.fill"
+        default: return "circle.fill"
+        }
+    }
+
+    private func statusColor(_ key: String) -> Color {
+        switch key {
+        case "succeeded": return .green
+        case "degraded", "awaitingConfirmation", "waitingConfirmation",
+             "waiting", "paused":
+            return .orange
+        case "failed": return .red
+        case "running": return .blue
+        default: return .gray
+        }
+    }
+
+    private func statusLabel(_ key: String) -> String {
+        switch key {
+        case "succeeded": return "已完成"
+        case "degraded": return "已降级"
+        case "noData": return "无数据"
+        case "failed": return "失败"
+        case "awaitingConfirmation", "waitingConfirmation", "waiting":
+            return "等待确认"
+        case "running": return "执行中"
+        case "paused": return "已暂停"
+        case "cancelled": return "已取消"
+        default: return key
+        }
+    }
+
+    // Overloads accept both String and String? (likewise Date / Date?)
+    // so the view compiles whichever optionality the core records use.
+    private func nonEmptyText(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func nonEmptyText(_ value: String?) -> String {
+        nonEmptyText(value ?? "")
+    }
+
+    private func timeText(_ date: Date) -> String {
+        date.formatted(date: .omitted, time: .shortened)
+    }
+
+    private func timeText(_ date: Date?) -> String {
+        guard let date else { return "" }
+        return timeText(date)
     }
 }
 

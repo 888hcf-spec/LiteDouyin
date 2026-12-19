@@ -1,9 +1,19 @@
 import Foundation
 
-/// Agent tool registry. Tools read only real local data or data synced via
-/// official Douyin OAuth. Write actions (publish / comment / DM / follow)
-/// only ever create drafts that need explicit user confirmation; when the
-/// official API does not support the action, the tool says so plainly.
+/// Truthful tool result: the text plus how it must be classified. Tools
+/// read only real local data or data synced via official Douyin OAuth;
+/// write actions only ever create drafts needing explicit confirmation.
+/// noData = nothing real to report, degraded = local template / demo data /
+/// partial result, succeeded = a real result (a created draft counts, and
+/// its text still says nothing was sent).
+struct ToolOutcome {
+    var text: String
+    var status: AgentTaskRecord.Status
+    var usedDemoData: Bool = false
+    var usedLocalTemplate: Bool = false
+    var errorMessage: String? = nil
+}
+
 struct AgentTool: Identifiable {
     var id: String
     var title: String
@@ -15,7 +25,15 @@ struct AgentTool: Identifiable {
     var needsConfirmation: Bool = false
     /// Arguments come from the model tool call (or empty in local mode);
     /// prompt is the original user text for local deterministic mode.
-    var run: @MainActor (AppStore, DouyinManager, String, [String: String]) -> String
+    var runOutcome: @MainActor (AppStore, DouyinManager, String, [String: String]) -> ToolOutcome
+
+    /// Text-only compatibility wrapper over runOutcome.
+    var run: @MainActor (AppStore, DouyinManager, String, [String: String]) -> String {
+        let outcome = runOutcome
+        return { store, douyin, prompt, args in
+            outcome(store, douyin, prompt, args).text
+        }
+    }
 
     var parametersSchema: [String: Any] {
         (try? JSONSerialization.jsonObject(with: Data(parametersJSON.utf8))) as? [String: Any]
@@ -29,24 +47,29 @@ enum AgentToolRegistry {
         AgentTool(id: "profile", title: "读取账号资料",
                   keywords: ["账号", "资料", "我的抖音", "分析一下我", "分析我的账号"]) { _, douyin, _, _ in
             guard douyin.isLoggedIn, let p = douyin.profile else {
-                return "尚未登录抖音或未同步到资料。请到「我的」用官方 OAuth 授权登录（需先在设置里填写开放平台 client_key/client_secret）。在登录前我不会编造账号数据。"
+                return ToolOutcome(
+                    text: "尚未登录抖音或未同步到资料。请到「我的」用官方 OAuth 授权登录（需先在设置里填写开放平台 client_key/client_secret）。在登录前我不会编造账号数据。",
+                    status: .noData)
             }
             var lines = ["昵称：\(p.nickname)", "简介：\(p.signature.isEmpty ? "（未填写）" : p.signature)"]
             if !p.city.isEmpty { lines.append("地区：\(p.province) \(p.city)") }
             if let f = douyin.followingCount { lines.append("关注：\(f)") }
             if let f = douyin.fansCount { lines.append("粉丝：\(f)") }
             if let sync = douyin.lastSync { lines.append("最近同步：\(Format.date(sync))（缓存数据，非实时）") }
-            return lines.joined(separator: "\n")
+            return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
         },
         AgentTool(id: "works", title: "读取作品列表",
                   keywords: ["作品", "视频列表", "最近十条", "最近的视频", "发布了什么"]) { store, _, _, _ in
             let works = store.videos.filter { $0.source == .douyin }
             if works.isEmpty {
-                return "暂无已同步的抖音作品。登录并同步后（scope video.list），这里会列出真实作品；在那之前我不会用示例数据冒充你的作品。"
+                return ToolOutcome(
+                    text: "暂无已同步的抖音作品。登录并同步后（scope video.list），这里会列出真实作品；在那之前我不会用示例数据冒充你的作品。",
+                    status: .noData)
             }
-            return works.prefix(10).enumerated().map { i, v in
+            let text = works.prefix(10).enumerated().map { i, v in
                 "\(i + 1). 《\(v.title)》播放 \(Format.compactNumber(v.playCount)) · 赞 \(Format.compactNumber(v.likeCount)) · 评论 \(Format.compactNumber(v.commentCount)) · 分享 \(Format.compactNumber(v.shareCount))（\(Format.date(v.createdAt))）"
             }.joined(separator: "\n")
+            return ToolOutcome(text: text, status: .succeeded)
         },
         AgentTool(id: "analyze", title: "作品数据分析",
                   keywords: ["分析", "播放量", "为什么下降", "效果最好", "数据", "运营", "趋势"]) { store, _, _, _ in
@@ -54,29 +77,39 @@ enum AgentToolRegistry {
         },
         AgentTool(id: "favorites", title: "整理收藏",
                   keywords: ["收藏", "喜欢", "整理"]) { store, _, _, _ in
-            let favs = store.videos.filter { store.favoriteIDs.contains($0.id) }
-            let liked = store.videos.filter { store.likedIDs.contains($0.id) }
+            // Demo samples never count as the user's real favorites/likes.
+            let favs = store.favoriteVideosExcludingDemo
+            let liked = store.likedVideosExcludingDemo
+            let excludedDemo = store.demoFavoriteOrLikedCount
             if favs.isEmpty && liked.isEmpty {
-                return "本地收藏与喜欢都是空的。在首页双击点赞、点星标收藏后，我可以按主题帮你整理。注意：抖音侧的点赞/收藏列表官方未开放，这里只有轻抖本地数据。"
+                var text = "本地收藏与喜欢都是空的。在首页双击点赞、点星标收藏后，我可以按主题帮你整理。注意：抖音侧的点赞/收藏列表官方未开放，这里只有轻抖本地数据。"
+                if excludedDemo > 0 {
+                    text = "你收藏/喜欢的只有示例视频（\(excludedDemo) 条，已排除不计入），没有真实收藏或喜欢。在真实视频上双击点赞、点星标收藏后，我再帮你整理；抖音侧的点赞/收藏列表官方未开放，这里只有轻抖本地数据。"
+                }
+                return ToolOutcome(text: text, status: .noData)
             }
             var byTag: [String: [String]] = [:]
             for v in favs + liked {
                 let key = v.tags.first ?? "未分类"
                 byTag[key, default: []].append(v.title)
             }
-            var lines = ["本地收藏 \(favs.count) 条、喜欢 \(liked.count) 条，按主题整理："]
+            var lines = ["本地收藏 \(favs.count) 条、喜欢 \(liked.count) 条（已排除示例 \(excludedDemo) 条），按主题整理："]
             for (tag, titles) in byTag.sorted(by: { $0.value.count > $1.value.count }) {
                 lines.append("· \(tag)（\(titles.count)）：\(titles.prefix(5).joined(separator: "；"))")
             }
-            return lines.joined(separator: "\n")
+            return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
         },
         AgentTool(id: "local", title: "本地视频列表",
                   keywords: ["本地", "素材", "导入"]) { store, _, _, _ in
             let locals = store.videos.filter { $0.source == .local }
-            if locals.isEmpty { return "本地还没有导入的视频。可以在首页点「+」发布入口，或在工具箱里导入。" }
-            return locals.enumerated().map { i, v in
+            if locals.isEmpty {
+                return ToolOutcome(text: "本地还没有导入的视频。可以在首页点「+」发布入口，或在工具箱里导入。",
+                                   status: .noData)
+            }
+            let text = locals.enumerated().map { i, v in
                 "\(i + 1). 《\(v.title)》时长 \(Format.duration(v.durationSeconds))"
             }.joined(separator: "\n")
+            return ToolOutcome(text: text, status: .succeeded)
         },
         AgentTool(id: "summary", title: "视频总结",
                   keywords: ["总结", "蒸馏", "概括", "讲了什么"]) { store, _, prompt, _ in
@@ -84,24 +117,36 @@ enum AgentToolRegistry {
         },
         AgentTool(id: "caption", title: "生成文案",
                   keywords: ["文案", "标题", "脚本", "写一条"]) { _, _, prompt, args in
-            "文案草稿（本地模板生成，接入模型后会更贴合你的主题）：\n"
+            // Always a local template here, even when a model chose this
+            // tool — classify degraded, never as model output. There is no
+            // vision model, so image prompts cannot be "seen" either.
+            var text = "文案草稿（本地模板生成，接入模型后会更贴合你的主题）：\n"
                 + "「\(args["topic"] ?? extractTopic(prompt))」\n"
                 + "把日常过成值得记录的样子。#日常 #记录生活\n"
                 + "提示：在设置里配置模型 API Key 后，我会结合你的作品数据生成更个性化的文案。"
+            let topicText = (args["topic"] ?? "") + prompt
+            if ["图片", "照片", "看图", "这张图", "截图"].contains(where: { topicText.contains($0) }) {
+                text += "\n注意：当前没有视觉模型，我看不到图片内容，以上只是按文字主题套的本地模板，没有识别画面。"
+            }
+            return ToolOutcome(text: text, status: .degraded, usedLocalTemplate: true)
         },
         AgentTool(id: "commentDraft", title: "评论草稿", keywords: ["评论"],
                   needsConfirmation: true) { store, _, prompt, args in
             let text = args["text"] ?? "说得太对了，尤其是「\(extractTopic(prompt))」这一点，深有同感。"
             store.addDraft(Draft(kind: .comment, title: "评论草稿", body: text,
                                  note: "评论发布官方未开放，确认后保留为草稿，需在抖音 App 内手动发布。"))
-            return "已生成评论草稿：「\(text)」\n评论发布官方未开放，我不会假装已发送；确认后草稿会保留，你可在抖音 App 内手动发布。"
+            return ToolOutcome(
+                text: "已生成评论草稿：「\(text)」\n评论发布官方未开放，我不会假装已发送；确认后草稿会保留，你可在抖音 App 内手动发布。",
+                status: .succeeded)
         },
         AgentTool(id: "messageDraft", title: "私信草稿", keywords: ["私信", "回复他", "回复她", "发消息给"],
                   needsConfirmation: true) { store, _, prompt, args in
             let text = args["text"] ?? "你好，关于「\(extractTopic(prompt))」，我明天会处理，处理好第一时间告诉你。"
             store.addDraft(Draft(kind: .message, title: "私信草稿", body: text,
                                  note: "私信读写官方未开放，确认后保留为草稿，需在抖音 App 内手动发送。"))
-            return "已生成私信草稿：「\(text)」\n私信官方未开放，我不会假装已发送；确认后草稿会保留。"
+            return ToolOutcome(
+                text: "已生成私信草稿：「\(text)」\n私信官方未开放，我不会假装已发送；确认后草稿会保留。",
+                status: .succeeded)
         },
         AgentTool(id: "publishDraft", title: "发布草稿", keywords: ["发布", "发视频", "投稿"],
                   needsConfirmation: true) { store, _, prompt, args in
@@ -110,14 +155,22 @@ enum AgentToolRegistry {
                                  body: "由 Agent 创建的发布草稿，可在发布页选择视频后补全。",
                                  tags: ["日常"],
                                  note: "官方发布需 video.create.bind 能力与审核；未开通前不假装发布。"))
-            return "已创建发布草稿《\(title)》。官方发布接口需 video.create.bind 能力审核，未开通前请在发布页导出后到抖音 App 手动发布；确认后草稿保留。"
+            return ToolOutcome(
+                text: "已创建发布草稿《\(title)》。官方发布接口需 video.create.bind 能力审核，未开通前请在发布页导出后到抖音 App 手动发布；确认后草稿保留。",
+                status: .succeeded)
         },
         AgentTool(id: "following", title: "关注数据",
                   keywords: ["关注了谁", "关注列表", "粉丝"]) { _, douyin, _, _ in
-            if let f = douyin.followingCount, let fans = douyin.fansCount {
-                return "已同步：关注 \(f) 人，粉丝 \(fans) 人（最近同步数据）。关注/粉丝明细列表需对应 scope 审核通过后才能拉取。"
+            if douyin.followingCount == nil && douyin.fansCount == nil {
+                return ToolOutcome(
+                    text: "关注/粉丝数据尚未同步成功。这需要开放平台对应 scope 审核通过；未开通时接口会报错，我不会编造名单。",
+                    status: .noData)
             }
-            return "关注/粉丝数据尚未同步成功。这需要开放平台对应 scope 审核通过；未开通时接口会报错，我不会编造名单。"
+            let followingText = douyin.followingCount.map { "\($0) 人" } ?? "未知（未同步到总数）"
+            let fansText = douyin.fansCount.map { "\($0) 人" } ?? "未知（未同步到总数）"
+            return ToolOutcome(
+                text: "已同步：关注 \(followingText)，粉丝 \(fansText)（最近同步数据）。关注/粉丝明细列表需对应 scope 审核通过后才能拉取。",
+                status: .succeeded)
         }
     ]
 
@@ -136,12 +189,14 @@ enum AgentToolRegistry {
     }
 
     @MainActor
-    static func analyzeWorks(store: AppStore) -> String {
+    static func analyzeWorks(store: AppStore) -> ToolOutcome {
         let works = store.videos.filter { $0.source == .douyin }
         guard !works.isEmpty else {
             let locals = store.videos.filter { $0.source == .local }
-            return "暂无已同步的抖音作品数据，无法做真实运营分析（本地视频 \(locals.count) 条没有播放数据）。"
-                + "登录抖音并同步作品后（scope video.list，统计为 30 天内离线数据），我会给出播放/点赞/评论/分享的真实分析。"
+            return ToolOutcome(
+                text: "暂无已同步的抖音作品数据，无法做真实运营分析（本地视频 \(locals.count) 条没有播放数据）。"
+                    + "登录抖音并同步作品后（scope video.list，统计为 30 天内离线数据），我会给出播放/点赞/评论/分享的真实分析。",
+                status: .noData)
         }
         let totalPlay = works.reduce(0) { $0 + $1.playCount }
         let totalLike = works.reduce(0) { $0 + $1.likeCount }
@@ -170,18 +225,25 @@ enum AgentToolRegistry {
                 + (recentAvg >= olderAvg ? "趋势向上。" : "趋势向下，建议复盘选题与开头 3 秒。"))
         }
         lines.append("注：以上为官方接口返回的离线统计（限 30 天内作品），非实时数据。")
-        return lines.joined(separator: "\n")
+        return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
     }
 
     @MainActor
-    static func summarize(store: AppStore, prompt: String) -> String {
-        // Pick the video whose title appears in the prompt, else most recent local/douyin video.
+    static func summarize(store: AppStore, prompt: String) -> ToolOutcome {
+        // Pick the video whose title appears in the prompt, else the most
+        // recent real (non-demo) video, else a demo sample — which is then
+        // explicitly labelled 示例 and classified degraded.
         let target = store.videos.first(where: { !$0.title.isEmpty && prompt.contains($0.title) })
-            ?? store.videos.first(where: { $0.source == .local || $0.source == .douyin })
+            ?? store.videos.first(where: { !$0.isDemo })
+            ?? store.videos.first(where: { $0.isDemo })
         guard let v = target else {
-            return "还没有可总结的视频。先导入本地视频或同步抖音作品，再让我蒸馏；我会基于标题、文案、标签与元数据做结构化总结，不会编造画面内容。"
+            return ToolOutcome(
+                text: "还没有可总结的视频。先导入本地视频或同步抖音作品，再让我蒸馏；我会基于标题、文案、标签与元数据做结构化总结，不会编造画面内容。",
+                status: .noData)
         }
-        var lines = ["《\(v.title)》结构化总结（基于元数据，非画面识别）："]
+        var lines = [v.isDemo
+            ? "【示例】《\(v.title)》结构化总结（这是内置示例测试流，不是你的真实视频；基于元数据，非画面识别）："
+            : "《\(v.title)》结构化总结（基于元数据，非画面识别）："]
         if !v.caption.isEmpty { lines.append("· 文案：\(v.caption)") }
         if !v.tags.isEmpty { lines.append("· 主题标签：\(v.tags.joined(separator: "、"))") }
         if v.durationSeconds > 0 { lines.append("· 时长：\(Format.duration(v.durationSeconds))") }
@@ -189,7 +251,11 @@ enum AgentToolRegistry {
             lines.append("· 数据：播放 \(Format.compactNumber(v.playCount))，赞 \(Format.compactNumber(v.likeCount))，评论 \(Format.compactNumber(v.commentCount))")
         }
         lines.append("· 来源：\(v.source.label)。如需字幕级蒸馏，可在工具箱提取音频后把字幕文本发给我，我再提炼观点与时间节点。")
-        return lines.joined(separator: "\n")
+        if v.isDemo {
+            return ToolOutcome(text: lines.joined(separator: "\n"),
+                               status: .degraded, usedDemoData: true)
+        }
+        return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
     }
 
     static func extractTopic(_ prompt: String) -> String {

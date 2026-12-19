@@ -257,15 +257,15 @@ final class AppStore: ObservableObject {
     nonisolated static func sampleVideos() -> [VideoItem] {
         [
             VideoItem(id: "sample-bipbop-16x9", title: "示例源 · Apple 公开测试流（可删除）",
-                      author: "Apple HLS 示例", caption: "这是用于验证播放器的公开测试流，不是抖音推荐内容。删除后不再出现。",
+                      author: "示例 · Apple HLS", caption: "这是用于验证播放器的公开测试流，不是抖音推荐内容。删除后不再出现。",
                       music: "无", tags: ["示例", "播放器测试"], source: .sample,
                       playURL: "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_16x9/bipbop_16x9_variant.m3u8"),
             VideoItem(id: "sample-bipbop-adv", title: "示例源 · Apple 高级 HLS 测试流（可删除）",
-                      author: "Apple HLS 示例", caption: "自适应码率测试流。导入你的本地视频后，首页会以你的内容为主。",
+                      author: "示例 · Apple HLS", caption: "自适应码率测试流。导入你的本地视频后，首页会以你的内容为主。",
                       music: "无", tags: ["示例", "HLS"], source: .sample,
                       playURL: "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_hevc/master.m3u8"),
             VideoItem(id: "sample-bipbop-4x3", title: "示例源 · Apple 4:3 测试流（可删除）",
-                      author: "Apple HLS 示例", caption: "第三条示例流，仅验证竖向分页与自动播放。",
+                      author: "示例 · Apple HLS", caption: "第三条示例流，仅验证竖向分页与自动播放。",
                       music: "无", tags: ["示例"], source: .sample,
                       playURL: "https://devstreaming-cdn.apple.com/videos/streaming/examples/bipbop_4x3/bipbop_4x3_variant.m3u8")
         ]
@@ -330,13 +330,81 @@ final class AppStore: ObservableObject {
         notify(title: "草稿已保存", body: "\(draft.kind.label)：\(draft.title)")
         save()
     }
-    func deleteDraft(_ draft: Draft) {
-        drafts.removeAll { $0.id == draft.id }
+    /// Replace an existing draft by id. Returns false (and inserts
+    /// nothing) when no draft with that id exists.
+    @discardableResult
+    func updateDraft(_ draft: Draft) -> Bool {
+        guard let i = drafts.firstIndex(where: { $0.id == draft.id }) else {
+            return false
+        }
+        drafts[i] = draft
         save()
+        return true
+    }
+    @discardableResult
+    func deleteDraft(_ draft: Draft) -> Bool {
+        let before = drafts.count
+        drafts.removeAll { $0.id == draft.id }
+        guard drafts.count != before else { return false }
+        save()
+        return true
+    }
+    func draft(id: String) -> Draft? {
+        drafts.first(where: { $0.id == id })
     }
 
-    func notify(title: String, body: String) {
-        notifications.insert(NotificationItem(title: title, body: body), at: 0)
+    // MARK: - Real statistics (demo samples never counted)
+
+    var favoriteVideosExcludingDemo: [VideoItem] {
+        videos.filter { favoriteIDs.contains($0.id) && !$0.isDemo }
+    }
+    var likedVideosExcludingDemo: [VideoItem] {
+        videos.filter { likedIDs.contains($0.id) && !$0.isDemo }
+    }
+    var favoriteCountExcludingDemo: Int { favoriteVideosExcludingDemo.count }
+    var likedCountExcludingDemo: Int { likedVideosExcludingDemo.count }
+    /// Favorited/liked demo samples, for "已排除示例 N 条" disclosures.
+    var demoFavoriteCount: Int {
+        videos.filter { favoriteIDs.contains($0.id) && $0.isDemo }.count
+    }
+    var demoLikedCount: Int {
+        videos.filter { likedIDs.contains($0.id) && $0.isDemo }.count
+    }
+    /// Distinct demo videos excluded from favorite/like statistics.
+    var demoFavoriteOrLikedCount: Int {
+        videos.filter {
+            $0.isDemo && (favoriteIDs.contains($0.id) || likedIDs.contains($0.id))
+        }.count
+    }
+    var demoVideoCount: Int { videos.filter { $0.isDemo }.count }
+    var realVideoCount: Int { videos.filter { !$0.isDemo }.count }
+
+    /// Same title+body merges into one entry (time refreshed, moved to
+    /// front, marked unread) while the previous copy is unread or within
+    /// this window; a read, older copy does not suppress a new one.
+    static let notificationDedupWindow: TimeInterval = 600
+
+    func notify(title: String, body: String, now: Date = Date()) {
+        let duplicates = notifications.indices.filter {
+            notifications[$0].title == title && notifications[$0].body == body
+        }
+        let shouldMerge = duplicates.contains {
+            !notifications[$0].isRead
+                || now.timeIntervalSince(notifications[$0].createdAt)
+                    < Self.notificationDedupWindow
+        }
+        if shouldMerge, let first = duplicates.first {
+            var merged = notifications[first]
+            for i in duplicates.reversed() {
+                notifications.remove(at: i)
+            }
+            merged.createdAt = now
+            merged.isRead = false
+            notifications.insert(merged, at: 0)
+        } else {
+            notifications.insert(
+                NotificationItem(title: title, body: body, createdAt: now), at: 0)
+        }
         notifications = Array(notifications.prefix(100))
         save()
     }
@@ -355,10 +423,11 @@ final class AppStore: ObservableObject {
         save()
     }
 
-    /// Hot topics aggregated from the local library only — labelled as such in UI.
+    /// Hot topics aggregated from the real local library only (demo samples
+    /// excluded) — labelled as such in UI.
     var hotTags: [(tag: String, count: Int)] {
         var counts: [String: Int] = [:]
-        for v in videos { for t in v.tags { counts[t, default: 0] += 1 } }
+        for v in videos where !v.isDemo { for t in v.tags { counts[t, default: 0] += 1 } }
         return counts.map { (tag: $0.key, count: $0.value) }.sorted { $0.count > $1.count }
     }
 

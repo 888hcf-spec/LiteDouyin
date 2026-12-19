@@ -16,6 +16,10 @@ struct ProfileView: View {
     var works: [VideoItem] { store.videos.filter { $0.source == .douyin } }
     var liked: [VideoItem] { store.videos.filter { store.likedIDs.contains($0.id) } }
     var favorites: [VideoItem] { store.videos.filter { store.favoriteIDs.contains($0.id) } }
+    // 示例隔离：喜欢/收藏计数排除示例视频（source == .sample，等价 isDemo），
+    // 示例本身仍可在列表中看到并带「示例」徽标。
+    var likedCountExcludingDemo: Int { liked.filter { $0.source != .sample }.count }
+    var favoriteCountExcludingDemo: Int { favorites.filter { $0.source != .sample }.count }
     var history: [VideoItem] {
         store.historyIDs.compactMap { id in store.videos.first(where: { $0.id == id }) }
     }
@@ -38,13 +42,18 @@ struct ProfileView: View {
                     dataCenter
                     Picker("内容", selection: $tab) {
                         Text("作品").tag(0)
-                        Text("喜欢").tag(1)
-                        Text("收藏").tag(2)
+                        Text("喜欢 \(likedCountExcludingDemo)").tag(1)
+                        Text("收藏 \(favoriteCountExcludingDemo)").tag(2)
                         Text("历史").tag(3)
                         Text("草稿").tag(4)
                     }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 14)
+                    if tab == 1 || tab == 2 {
+                        Text("喜欢/收藏计数不含示例视频；示例仍会显示在下方并标「示例」。")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 14)
+                    }
                     if tab == 4 {
                         draftsList
                     } else if currentList.isEmpty {
@@ -57,6 +66,15 @@ struct ProfileView: View {
                             ForEach(currentList) { video in
                                 Button { detailVideo = video } label: {
                                     VideoGridCell(video: video)
+                                        .overlay(alignment: .topLeading) {
+                                            if video.source == .sample {
+                                                Text("示例").font(.caption2.bold())
+                                                    .foregroundStyle(.white)
+                                                    .padding(.horizontal, 6).padding(.vertical, 2)
+                                                    .background(Color.orange, in: Capsule())
+                                                    .padding(4)
+                                            }
+                                        }
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -175,7 +193,8 @@ struct ProfileView: View {
             dataRow(title: "作品与统计（30 天离线）", state: works.isEmpty ? "暂无数据" : "最近同步 \(works.count) 条")
             dataRow(title: "关注 / 粉丝", state: douyin.followingCount != nil ? "最近同步" : "未开通或未同步")
             dataRow(title: "推荐流 / 私信 / 评论发布", state: "官方未开放")
-            dataRow(title: "喜欢 / 收藏 / 历史 / 草稿", state: "本地数据")
+            dataRow(title: "喜欢 / 收藏 / 历史 / 草稿",
+                    state: "本地数据 · 喜欢 \(likedCountExcludingDemo) · 收藏 \(favoriteCountExcludingDemo)（不含示例）")
             if let sync = douyin.lastSync {
                 Text("最后同步：\(Format.date(sync))（缓存，非实时）")
                     .font(.caption).foregroundStyle(.secondary)

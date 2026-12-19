@@ -23,6 +23,15 @@ struct RootView: View {
                 .tag(3)
                 .badge(store.unreadCount)
         }
+        // Switching tabs always drops the keyboard first, so it can
+        // never linger over (or block) the tab bar / next page. No view
+        // here ignores the safe area, so the tab bar stays reachable
+        // while the keyboard is up.
+        .onChange(of: store.selectedTab) { _, _ in
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
+        }
         .onAppear { syncAccountNamespace() }
         .onChange(of: douyin.openID) { _, _ in syncAccountNamespace() }
         .onChange(of: douyin.loginState) { _, _ in syncAccountNamespace() }

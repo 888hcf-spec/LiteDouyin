@@ -10,7 +10,15 @@ import SwiftUI
 /// confirmation (idempotent — replaying confirmation does not re-run).
 ///
 /// Flow (no API key): deterministic local keyword routing over the same
-/// tool registry, clearly labelled as local mode.
+/// tool registry, clearly labelled as local-template mode. A local run is
+/// never marked as a model success: its final status is degraded / noData /
+/// failed / awaitingConfirmation according to the real tool outcomes.
+///
+/// Truthfulness: every step writes an AgentStepRecord. `usedModel` and
+/// `modelName` are recorded only after the responder actually returned;
+/// `modelStatusText` shows a provider/model only while calling it or after
+/// a call really succeeded. Notifications are worded by the real final
+/// status, never unconditionally "任务完成".
 ///
 /// Concurrency: every run carries a generation token. Cancelling bumps the
 /// generation, so late callbacks from an old task cannot overwrite the
@@ -22,6 +30,11 @@ final class AgentEngine: ObservableObject {
 
     @Published var state: MascotState = .idle
     @Published var statusText: String = "待机中"
+    /// Truthful top-of-screen model status: "尚未配置模型" when no key is
+    /// configured, "本地模板 · 未调用 AI 模型" before the first real call,
+    /// "正在调用 X" during a call, and provider/model only after a call
+    /// really returned.
+    @Published var modelStatusText: String = "尚未配置模型"
     @Published var isRunning = false
     @Published var isPaused = false
     /// Saved write action awaiting confirmation (nil when none).
@@ -32,6 +45,7 @@ final class AgentEngine: ObservableObject {
     var pendingConfirmation: String? { pendingAction?.summary }
 
     static let maxSteps = 8
+    static let noModelHint = "尚未配置模型，请先在设置中配置 API Key。"
 
     private let store: AppStore
     private let douyin: DouyinManager
@@ -39,8 +53,12 @@ final class AgentEngine: ObservableObject {
     /// True when a responder was injected (unit tests); counts as model-ready.
     private let hasInjectedResponder: Bool
     private var currentTask: Task<Void, Never>?
+    private var currentTaskID: String?
     private var generation = 0
     private var lastPrompt: String = ""
+    /// Set only after a responder call really returned in this session.
+    private var hasModelSucceeded = false
+    private var lastModelDisplay: String?
     /// In-memory continuation for resuming the model loop after confirmation.
     private var continuation: (actionID: String, taskID: String,
                                messages: [AgentMessage], prompt: String)?
@@ -56,6 +74,25 @@ final class AgentEngine: ObservableObject {
         // Restore a still-pending action after relaunch (confirmation then
         // executes the saved action once, without model continuation).
         pendingAction = store.pendingActions.first(where: { $0.status == .pending })
+        refreshModelStatusText()
+    }
+
+    private var hasModelKey: Bool {
+        hasInjectedResponder
+            || !AgentProviderClient.apiKey(for: store.selectedModel).isEmpty
+    }
+
+    /// Recompute the idle model status (e.g. after the user saves a key in
+    /// Settings). Never claims a model was called before one really was.
+    func refreshModelStatusText() {
+        guard !isRunning else { return }
+        if !hasModelKey {
+            modelStatusText = "尚未配置模型"
+        } else if hasModelSucceeded, let display = lastModelDisplay {
+            modelStatusText = display
+        } else {
+            modelStatusText = "本地模板 · 未调用 AI 模型"
+        }
     }
 
     // MARK: - Public controls
@@ -64,6 +101,7 @@ final class AgentEngine: ObservableObject {
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !isRunning else { return }
         lastPrompt = prompt
+        refreshModelStatusText()
         store.chatMessages.append(ChatMessage(role: .user, text: prompt))
         store.save()
         startRun(prompt: prompt)
@@ -81,41 +119,65 @@ final class AgentEngine: ObservableObject {
         consumed.status = .consumed
         store.updatePendingAction(consumed)
         pendingAction = nil
+        let taskID = action.taskID
         guard let tool = AgentToolRegistry.tool(id: action.toolName) else {
+            appendStepRecord(
+                AgentStepRecord(toolID: action.toolName, title: "待确认动作",
+                                status: .failed,
+                                resultSummary: "工具「\(action.toolName)」不存在，动作已取消",
+                                finishedAt: Date(),
+                                errorMessage: "未知工具：\(action.toolName)"),
+                taskID: taskID)
             appendAssistant("待确认动作的工具「\(action.toolName)」不存在，已取消该动作。")
+            finalizeTask(taskID: taskID, status: .failed)
             return false
         }
         let args = ToolCallingCodec.parseArgumentsJSON(action.argumentsJSON)
-        let result = tool.run(store, douyin, lastPrompt, args)
+        let prompt = lastPrompt.isEmpty ? taskPrompt(taskID: taskID) : lastPrompt
+        let startedAt = Date()
+        let outcome = tool.runOutcome(store, douyin, prompt, args)
+        updateAwaitingStep(taskID: taskID, tool: tool, outcome: outcome,
+                           startedAt: startedAt)
         store.save()
         if let cont = continuation, cont.actionID == action.id {
             continuation = nil
             var messages = cont.messages
-            messages.append(AgentMessage(role: "tool", content: result,
+            messages.append(AgentMessage(role: "tool", content: outcome.text,
                                          toolCallID: action.id, toolName: action.toolName))
-            appendAssistant("已确认并执行：\(action.summary)\n\(result)")
+            appendAssistant("已确认并执行：\(action.summary)\n\(outcome.text)")
+            setTaskStatus(taskID: taskID, status: .running)
             resumeModelLoop(prompt: cont.prompt, taskID: cont.taskID, messages: messages)
         } else {
-            state = .success
-            statusText = "任务已完成"
-            appendAssistant("已确认并执行：\(action.summary)\n\(result)")
+            appendAssistant("已确认并执行：\(action.summary)\n\(outcome.text)")
+            finalizeTask(taskID: taskID, status: aggregateStatus(taskID: taskID))
         }
         return true
     }
 
     func cancelPending() {
-        if var action = pendingAction {
-            action.status = .cancelled
-            store.updatePendingAction(action)
-        }
+        guard let action = pendingAction else { return }
+        var cancelled = action
+        cancelled.status = .cancelled
+        store.updatePendingAction(cancelled)
         pendingAction = nil
         continuation = nil
+        updateAwaitingStepStatus(taskID: action.taskID, toolID: action.toolName,
+                                 status: .cancelled, summary: "用户已取消，未执行")
+        setTaskStatus(taskID: action.taskID, status: .cancelled, finished: true)
         state = .idle
         statusText = "已取消"
         appendAssistant("已取消该动作，未执行任何写操作。")
     }
 
     func cancelRunning() {
+        if isRunning, let taskID = currentTaskID {
+            appendStepRecord(
+                AgentStepRecord(toolID: "system", title: "用户取消任务",
+                                status: .cancelled, resultSummary: "任务已取消",
+                                finishedAt: Date()),
+                taskID: taskID)
+            setTaskStatus(taskID: taskID, status: .cancelled, finished: true)
+        }
         // Bump generation first: any late callback from the old task is
         // recognised as stale and dropped.
         generation += 1
@@ -125,18 +187,25 @@ final class AgentEngine: ObservableObject {
         isPaused = false
         state = .idle
         statusText = "已取消"
+        refreshModelStatusText()
     }
 
     func pauseRunning() {
         guard isRunning, !isPaused else { return }
         isPaused = true
         statusText = "已暂停（步间生效）"
+        if let taskID = currentTaskID {
+            setTaskStatus(taskID: taskID, status: .paused)
+        }
     }
 
     func resumeRunning() {
         guard isPaused else { return }
         isPaused = false
         statusText = "正在执行任务"
+        if let taskID = currentTaskID {
+            setTaskStatus(taskID: taskID, status: .running)
+        }
     }
 
     func retryLast() {
@@ -159,6 +228,7 @@ final class AgentEngine: ObservableObject {
         store.agentTasks.append(record)
         store.save()
         let taskID = record.id
+        currentTaskID = taskID
         currentTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.execute(prompt: prompt, taskID: taskID, generation: gen)
@@ -169,8 +239,10 @@ final class AgentEngine: ObservableObject {
         generation += 1
         let gen = generation
         isRunning = true
+        isPaused = false
         state = .thinking
         statusText = "正在思考"
+        currentTaskID = taskID
         currentTask = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.modelLoop(prompt: prompt, taskID: taskID,
@@ -188,22 +260,210 @@ final class AgentEngine: ObservableObject {
         }
     }
 
-    private func addStep(_ text: String, taskID: String, generation gen: Int) {
+    // MARK: - Step / task recording
+
+    private func taskIndex(taskID: String) -> Int? {
+        store.agentTasks.firstIndex(where: { $0.id == taskID })
+    }
+
+    private func taskPrompt(taskID: String) -> String {
+        guard let i = taskIndex(taskID: taskID) else { return "" }
+        return store.agentTasks[i].prompt
+    }
+
+    static func truncatedSummary(_ text: String, limit: Int = 120) -> String {
+        let singleLine = text
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if singleLine.count <= limit { return singleLine }
+        return String(singleLine.prefix(limit)) + "…"
+    }
+
+    /// Derive task-level model/template flags from the real step records.
+    /// modelName comes only from a step where the model really returned.
+    private func syncTaskFlags(index i: Int) {
+        let records = store.agentTasks[i].stepRecords
+        if let modelStep = records.last(where: { $0.usedModel }) {
+            store.agentTasks[i].usedModel = true
+            if let name = modelStep.modelName {
+                store.agentTasks[i].modelName = name
+            }
+        }
+        if records.contains(where: { $0.usedLocalTemplate }) {
+            store.agentTasks[i].usedLocalTemplate = true
+        }
+    }
+
+    private func appendStepRecord(_ record: AgentStepRecord, taskID: String) {
+        guard let i = taskIndex(taskID: taskID) else { return }
+        store.agentTasks[i].stepRecords.append(record)
+        var line = "\(record.title)（\(record.status.label)）"
+        if !record.resultSummary.isEmpty {
+            line += "：\(record.resultSummary)"
+        }
+        store.agentTasks[i].steps.append(line)
+        syncTaskFlags(index: i)
+        store.save()
+    }
+
+    private func addStepRecord(_ record: AgentStepRecord, taskID: String,
+                               generation gen: Int) {
         guard gen == generation else { return }
-        if let i = store.agentTasks.firstIndex(where: { $0.id == taskID }) {
-            store.agentTasks[i].steps.append(text)
+        appendStepRecord(record, taskID: taskID)
+    }
+
+    /// Meta / narrative step (toolID "system" or "local"); excluded from
+    /// the aggregate outcome by AgentTaskRecord.aggregateStatus.
+    private func addStep(_ text: String, taskID: String, generation gen: Int,
+                         toolID: String = "system",
+                         status: AgentTaskRecord.Status = .succeeded,
+                         usedLocalTemplate: Bool = false,
+                         errorMessage: String? = nil) {
+        addStepRecord(
+            AgentStepRecord(toolID: toolID, title: text, status: status,
+                            resultSummary: Self.truncatedSummary(text),
+                            usedLocalTemplate: usedLocalTemplate,
+                            finishedAt: Date(), errorMessage: errorMessage),
+            taskID: taskID, generation: gen)
+    }
+
+    private func recordToolOutcome(tool: AgentTool, outcome: ToolOutcome,
+                                   startedAt: Date, taskID: String,
+                                   generation gen: Int) {
+        addStepRecord(
+            AgentStepRecord(toolID: tool.id, title: tool.title,
+                            status: outcome.status,
+                            resultSummary: Self.truncatedSummary(outcome.text),
+                            usedLocalTemplate: outcome.usedLocalTemplate,
+                            usedDemoData: outcome.usedDemoData,
+                            startedAt: startedAt, finishedAt: Date(),
+                            errorMessage: outcome.errorMessage),
+            taskID: taskID, generation: gen)
+    }
+
+    /// After confirmation, the awaiting step becomes the real outcome step
+    /// (so the aggregate no longer sees a dangling 等待确认）.
+    private func updateAwaitingStep(taskID: String, tool: AgentTool,
+                                    outcome: ToolOutcome, startedAt: Date) {
+        guard let i = taskIndex(taskID: taskID) else { return }
+        if let j = store.agentTasks[i].stepRecords.lastIndex(where: {
+            $0.toolID == tool.id && $0.status.isAwaitingConfirmation
+        }) {
+            store.agentTasks[i].stepRecords[j].status = outcome.status
+            store.agentTasks[i].stepRecords[j].resultSummary =
+                Self.truncatedSummary(outcome.text)
+            store.agentTasks[i].stepRecords[j].usedLocalTemplate =
+                store.agentTasks[i].stepRecords[j].usedLocalTemplate
+                || outcome.usedLocalTemplate
+            store.agentTasks[i].stepRecords[j].usedDemoData = outcome.usedDemoData
+            store.agentTasks[i].stepRecords[j].startedAt = startedAt
+            store.agentTasks[i].stepRecords[j].finishedAt = Date()
+            store.agentTasks[i].stepRecords[j].errorMessage = outcome.errorMessage
+            store.agentTasks[i].steps.append(
+                "确认执行：\(tool.title)（\(outcome.status.label)）")
+            syncTaskFlags(index: i)
+            store.save()
+        } else {
+            appendStepRecord(
+                AgentStepRecord(toolID: tool.id, title: tool.title,
+                                status: outcome.status,
+                                resultSummary: Self.truncatedSummary(outcome.text),
+                                usedLocalTemplate: outcome.usedLocalTemplate,
+                                usedDemoData: outcome.usedDemoData,
+                                startedAt: startedAt, finishedAt: Date(),
+                                errorMessage: outcome.errorMessage),
+                taskID: taskID)
+        }
+    }
+
+    private func updateAwaitingStepStatus(taskID: String, toolID: String,
+                                          status: AgentTaskRecord.Status,
+                                          summary: String) {
+        guard let i = taskIndex(taskID: taskID) else { return }
+        if let j = store.agentTasks[i].stepRecords.lastIndex(where: {
+            $0.toolID == toolID && $0.status.isAwaitingConfirmation
+        }) {
+            store.agentTasks[i].stepRecords[j].status = status
+            store.agentTasks[i].stepRecords[j].resultSummary = summary
+            store.agentTasks[i].stepRecords[j].finishedAt = Date()
+            store.agentTasks[i].steps.append("\(summary)（\(status.label)）")
             store.save()
         }
     }
 
-    private func finish(_ status: AgentTaskRecord.Status, taskID: String, generation gen: Int) {
-        guard gen == generation else { return }
-        if let i = store.agentTasks.firstIndex(where: { $0.id == taskID }) {
+    private func setTaskStatus(taskID: String, status: AgentTaskRecord.Status,
+                               finished: Bool = false) {
+        guard let i = taskIndex(taskID: taskID) else { return }
+        store.agentTasks[i].status = status
+        store.agentTasks[i].finishedAt = finished ? Date() : nil
+        store.save()
+    }
+
+    private func aggregateStatus(taskID: String) -> AgentTaskRecord.Status {
+        guard let i = taskIndex(taskID: taskID) else { return .failed }
+        return AgentTaskRecord.aggregateStatus(
+            stepRecords: store.agentTasks[i].stepRecords,
+            usedLocalTemplate: store.agentTasks[i].usedLocalTemplate)
+    }
+
+    static func notificationTitle(for status: AgentTaskRecord.Status) -> String? {
+        switch status {
+        case .succeeded: return "Agent 任务完成"
+        case .degraded: return "Agent 任务降级完成"
+        case .noData: return "Agent 任务无数据"
+        case .failed: return "Agent 任务失败"
+        case .awaitingConfirmation, .waitingConfirmation: return "Agent 等待确认"
+        case .cancelled: return "Agent 任务已取消"
+        case .running, .paused: return nil
+        }
+    }
+
+    /// Single exit point for a run segment: records the real final status,
+    /// presentation, and a status-worded notification (deduplicated in
+    /// AppStore.notify).
+    private func finalizeTask(taskID: String, status: AgentTaskRecord.Status) {
+        var prompt = ""
+        if let i = taskIndex(taskID: taskID) {
+            syncTaskFlags(index: i)
             store.agentTasks[i].status = status
+            store.agentTasks[i].finishedAt =
+                status.isAwaitingConfirmation ? nil : Date()
+            prompt = store.agentTasks[i].prompt
         }
         store.save()
         isRunning = false
         isPaused = false
+        switch status {
+        case .succeeded:
+            state = .success
+            statusText = "任务已完成"
+        case .degraded:
+            state = .idle
+            statusText = "降级完成"
+        case .noData:
+            state = .idle
+            statusText = "无数据"
+        case .failed:
+            state = .failure
+            statusText = "任务执行失败"
+        case .awaitingConfirmation, .waitingConfirmation:
+            state = .waiting
+            statusText = "正在等待确认"
+        case .cancelled:
+            state = .idle
+            statusText = "已取消"
+        case .running, .paused:
+            break
+        }
+        if let title = Self.notificationTitle(for: status) {
+            store.notify(title: title, body: String(prompt.prefix(60)))
+        }
+    }
+
+    private func finish(_ status: AgentTaskRecord.Status, taskID: String,
+                        generation gen: Int) {
+        guard gen == generation else { return }
+        finalizeTask(taskID: taskID, status: status)
     }
 
     private func appendAssistant(_ text: String) {
@@ -212,12 +472,7 @@ final class AgentEngine: ObservableObject {
     }
 
     private func execute(prompt: String, taskID: String, generation gen: Int) async {
-        let config = store.selectedModel
-        let hasKey = hasInjectedResponder
-            || !AgentProviderClient.apiKey(for: config).isEmpty
-        if hasKey {
-            addStep("模型 Tool Calling：\(config.provider.rawValue) / \(config.model)",
-                    taskID: taskID, generation: gen)
+        if hasModelKey {
             var messages = [AgentMessage(role: "system", content: Self.systemPrompt)]
             for msg in store.chatMessages.suffix(12) {
                 messages.append(AgentMessage(role: msg.role.rawValue, content: msg.text))
@@ -227,15 +482,13 @@ final class AgentEngine: ObservableObject {
         } else {
             await localLoop(prompt: prompt, taskID: taskID, generation: gen)
         }
-        if isCurrent(gen) {
-            store.notify(title: "Agent 任务完成", body: String(prompt.prefix(60)))
-        }
     }
 
     static let systemPrompt = """
     你是轻抖的 AI Agent「小轻」。你可以使用提供的工具读取真实授权数据与本地数据，\
     根据工具结果决定下一步，不要编造账号数据。抖音推荐流、私信、评论发布等官方未开放的\
-    功能要如实说明。写操作工具会先请用户确认。回答简洁、中文。
+    功能要如实说明。当前没有视觉模型，看不到图片内容，涉及图片时要如实说明并降级处理。\
+    写操作工具会先请用户确认。回答简洁、中文。
     """
 
     // MARK: - Model tool-calling loop
@@ -250,6 +503,8 @@ final class AgentEngine: ObservableObject {
             guard isCurrent(gen) else { return }
             state = .thinking
             statusText = stepIndex == 0 ? "正在思考" : "正在规划下一步（第 \(stepIndex + 1) 步）"
+            modelStatusText = "正在调用 \(config.provider.rawValue) / \(config.model)"
+            let startedAt = Date()
             let streamed = StreamBox()
             do {
                 let result = try await responder(config, messages, tools) { [weak self] delta in
@@ -262,6 +517,11 @@ final class AgentEngine: ObservableObject {
                 // Let queued delta updates land before deciding.
                 try? await Task.sleep(nanoseconds: 120_000_000)
                 guard isCurrent(gen) else { return }
+                // The responder really returned: only now may the task and
+                // the top status claim this provider/model.
+                hasModelSucceeded = true
+                lastModelDisplay = "\(config.provider.rawValue) / \(config.model)"
+                modelStatusText = lastModelDisplay ?? modelStatusText
                 switch result {
                 case .text(let text):
                     let finalText = streamed.text.isEmpty ? text : streamed.text
@@ -270,12 +530,29 @@ final class AgentEngine: ObservableObject {
                     } else {
                         store.save()
                     }
-                    state = .success
-                    statusText = "任务已完成"
-                    addStep("模型回复完成", taskID: taskID, generation: gen)
-                    finish(.succeeded, taskID: taskID, generation: gen)
+                    addStepRecord(
+                        AgentStepRecord(
+                            toolID: "model", title: "模型回复",
+                            status: finalText.isEmpty ? .degraded : .succeeded,
+                            usedModel: true, modelName: config.model,
+                            resultSummary: finalText.isEmpty
+                                ? "模型未返回内容"
+                                : Self.truncatedSummary(finalText),
+                            startedAt: startedAt, finishedAt: Date()),
+                        taskID: taskID, generation: gen)
+                    finish(aggregateStatus(taskID: taskID),
+                           taskID: taskID, generation: gen)
                     return
                 case .toolCalls(let calls, let assistantText):
+                    addStepRecord(
+                        AgentStepRecord(
+                            toolID: "model", title: "模型规划",
+                            status: .succeeded,
+                            usedModel: true, modelName: config.model,
+                            resultSummary: "请求调用工具："
+                                + calls.map { $0.name }.joined(separator: "、"),
+                            startedAt: startedAt, finishedAt: Date()),
+                        taskID: taskID, generation: gen)
                     messages.append(AgentMessage(role: "assistant",
                                                  content: assistantText,
                                                  toolCalls: calls))
@@ -283,8 +560,15 @@ final class AgentEngine: ObservableObject {
                         await waitWhilePaused(generation: gen)
                         guard isCurrent(gen) else { return }
                         guard let tool = AgentToolRegistry.tool(id: call.name) else {
-                            addStep("模型请求了未知工具「\(call.name)」，已回传错误",
-                                    taskID: taskID, generation: gen)
+                            addStepRecord(
+                                AgentStepRecord(
+                                    toolID: call.name,
+                                    title: "未知工具「\(call.name)」",
+                                    status: .failed,
+                                    resultSummary: "工具 \(call.name) 不存在，已回传错误",
+                                    finishedAt: Date(),
+                                    errorMessage: "未知工具：\(call.name)"),
+                                taskID: taskID, generation: gen)
                             messages.append(AgentMessage(
                                 role: "tool", content: "错误：工具 \(call.name) 不存在。",
                                 toolCallID: call.id, toolName: call.name))
@@ -302,20 +586,29 @@ final class AgentEngine: ObservableObject {
                                             messages: messages, prompt: prompt)
                             state = .waiting
                             statusText = "正在等待确认"
-                            addStep("等待用户确认：\(action.summary)",
-                                    taskID: taskID, generation: gen)
+                            addStepRecord(
+                                AgentStepRecord(
+                                    toolID: tool.id, title: tool.title,
+                                    status: .awaitingConfirmation,
+                                    resultSummary: Self.truncatedSummary(action.summary)),
+                                taskID: taskID, generation: gen)
                             appendAssistant("我准备执行「\(action.summary)」。这是会影响账号或他人的写操作，确认后我只执行这一个已保存的动作；官方未开放的功能不会假装已发送。")
-                            finish(.waitingConfirmation, taskID: taskID, generation: gen)
+                            finish(.awaitingConfirmation, taskID: taskID, generation: gen)
                             return
                         }
                         state = .working
                         statusText = "正在执行：\(tool.title)"
-                        addStep("调用工具「\(tool.title)」", taskID: taskID, generation: gen)
-                        let output = tool.run(store, douyin, prompt, call.arguments)
+                        let toolStartedAt = Date()
+                        let outcome = tool.runOutcome(store, douyin, prompt,
+                                                      call.arguments)
                         store.save()
-                        addStep("工具「\(tool.title)」完成", taskID: taskID, generation: gen)
-                        messages.append(AgentMessage(role: "tool", content: output,
-                                                     toolCallID: call.id, toolName: call.name))
+                        recordToolOutcome(tool: tool, outcome: outcome,
+                                          startedAt: toolStartedAt,
+                                          taskID: taskID, generation: gen)
+                        messages.append(AgentMessage(role: "tool",
+                                                     content: outcome.text,
+                                                     toolCallID: call.id,
+                                                     toolName: call.name))
                     }
                 }
             } catch {
@@ -323,24 +616,39 @@ final class AgentEngine: ObservableObject {
                 state = .failure
                 statusText = "任务执行失败"
                 lastError = error.localizedDescription
+                modelStatusText = "模型调用失败，未获得回复"
+                addStepRecord(
+                    AgentStepRecord(
+                        toolID: "model", title: "模型调用",
+                        status: .failed,
+                        resultSummary: Self.truncatedSummary(error.localizedDescription),
+                        startedAt: startedAt, finishedAt: Date(),
+                        errorMessage: error.localizedDescription),
+                    taskID: taskID, generation: gen)
                 appendAssistant("模型调用失败：\(error.localizedDescription)\n请检查设置中的 API Key、Base URL 与模型名，或点重试。")
-                addStep("模型调用失败", taskID: taskID, generation: gen)
                 finish(.failed, taskID: taskID, generation: gen)
                 return
             }
         }
         guard isCurrent(gen) else { return }
-        state = .failure
-        statusText = "任务执行失败"
         appendAssistant("已达到最大执行步数（\(Self.maxSteps) 步），任务停止。可以把需求拆小一点再试。")
-        addStep("达到最大步数停止", taskID: taskID, generation: gen)
+        addStep("达到最大步数停止", taskID: taskID, generation: gen,
+                status: .failed, errorMessage: "达到最大执行步数")
         finish(.failed, taskID: taskID, generation: gen)
     }
 
     // MARK: - Local deterministic mode (no API key, clearly labelled)
 
     private func localLoop(prompt: String, taskID: String, generation gen: Int) async {
-        addStep("本地工具模式（未配置模型 API Key）", taskID: taskID, generation: gen)
+        modelStatusText = "尚未配置模型"
+        if let i = taskIndex(taskID: taskID) {
+            store.agentTasks[i].usedLocalTemplate = true
+            store.agentTasks[i].usedModel = false
+            store.agentTasks[i].modelName = nil
+            store.save()
+        }
+        addStep("本地模板模式（尚未配置模型）", taskID: taskID, generation: gen,
+                toolID: "local", status: .degraded, usedLocalTemplate: true)
         let tools = AgentToolRegistry.match(prompt: prompt)
         var results: [String] = []
         for tool in tools {
@@ -356,35 +664,48 @@ final class AgentEngine: ObservableObject {
                 pendingAction = action
                 state = .waiting
                 statusText = "正在等待确认"
-                addStep("等待用户确认：\(action.summary)", taskID: taskID, generation: gen)
+                addStepRecord(
+                    AgentStepRecord(
+                        toolID: tool.id, title: tool.title,
+                        status: .awaitingConfirmation,
+                        resultSummary: Self.truncatedSummary(action.summary),
+                        usedLocalTemplate: true),
+                    taskID: taskID, generation: gen)
                 let preview = results.isEmpty
                     ? "我准备执行「\(action.summary)」，确认后只执行这一个已保存的动作。"
                     : results.joined(separator: "\n\n")
                         + "\n\n另外我准备执行「\(action.summary)」，确认后只执行这一个已保存的动作。"
-                appendAssistant(preview)
-                finish(.waitingConfirmation, taskID: taskID, generation: gen)
+                appendAssistant(preview + "\n\n" + Self.noModelHint)
+                finish(.awaitingConfirmation, taskID: taskID, generation: gen)
                 return
             }
             state = .working
             statusText = "正在执行：\(tool.title)"
-            addStep("调用工具「\(tool.title)」", taskID: taskID, generation: gen)
-            results.append(tool.run(store, douyin, prompt, [:]))
-            addStep("工具「\(tool.title)」完成", taskID: taskID, generation: gen)
+            let startedAt = Date()
+            let outcome = tool.runOutcome(store, douyin, prompt, [:])
+            store.save()
+            recordToolOutcome(tool: tool, outcome: outcome, startedAt: startedAt,
+                              taskID: taskID, generation: gen)
+            results.append(outcome.text)
         }
         guard isCurrent(gen) else { return }
         let answer: String
         if results.isEmpty {
-            answer = "我是小轻。现在还没配置模型 API Key，我先用本地工具帮你处理账号数据、收藏整理、文案草稿等。"
+            var text = "我是小轻。" + Self.noModelHint
+                + "我先用本地工具帮你处理账号数据、收藏整理、文案草稿等。"
                 + "在「设置 → Agent 模型」填入 OpenAI / DeepSeek / Gemini / Claude 或任意 OpenAI 兼容服务的 Key 后，我就能用 Tool Calling 自主规划多步骤任务。"
                 + "\n\n你可以试试：「分析我最近十条作品」「整理我的收藏」「帮我总结这个视频」。"
+            if ["图片", "照片", "看图", "这张图", "截图"].contains(where: { prompt.contains($0) }) {
+                text += "\n注意：当前没有视觉模型，我看不到图片内容，只能按文字处理。"
+            }
+            answer = text
         } else {
             answer = results.joined(separator: "\n\n")
-                + "\n\n（本地工具结果；配置模型 API Key 后可获得 Tool Calling 多步骤分析。）"
+                + "\n\n" + Self.noModelHint
+                + "\n（以上为本地工具结果，未调用 AI 模型。）"
         }
         appendAssistant(answer)
-        state = .success
-        statusText = "任务已完成"
-        finish(.succeeded, taskID: taskID, generation: gen)
+        finish(aggregateStatus(taskID: taskID), taskID: taskID, generation: gen)
     }
 
     private static func localArguments(for toolID: String, prompt: String) -> [String: String] {

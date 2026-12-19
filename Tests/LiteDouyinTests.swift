@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import LiteDouyin
 
 final class LiteDouyinTests: XCTestCase {
@@ -391,5 +392,387 @@ extension LiteDouyinTests {
         let text = String(data: data, encoding: .utf8) ?? ""
         XCTAssertFalse(text.lowercased().contains("apikey"))
         XCTAssertFalse(text.lowercased().contains("api_key"))
+    }
+}
+
+
+// MARK: - v1.1.1 truthfulness tests
+// Local-template / demo / no-data outcomes must never pose as model success.
+
+extension LiteDouyinTests {
+
+    @MainActor
+    func makeCleanStore() -> AppStore {
+        let store = AppStore()
+        store.videos = []
+        store.likedIDs = []
+        store.favoriteIDs = []
+        store.drafts = []
+        store.notifications = []
+        store.chatMessages = []
+        store.agentTasks = []
+        store.pendingActions = []
+        return store
+    }
+
+    @MainActor
+    func makeOfflineDouyin() -> DouyinManager {
+        DouyinManager(secrets: InMemorySecretStore(),
+                      transport: FakeTransport { _ in FakeTransport.json([:]) })
+    }
+
+    func testStatusLabelsTruthful() {
+        XCTAssertEqual(AgentTaskRecord.Status.degraded.label, "降级完成")
+        XCTAssertEqual(AgentTaskRecord.Status.noData.label, "无数据")
+        XCTAssertEqual(AgentTaskRecord.Status.awaitingConfirmation.label, "等待确认")
+        XCTAssertEqual(AgentTaskRecord.Status.waitingConfirmation.label, "等待确认")
+        XCTAssertEqual(AgentTaskRecord.Status.succeeded.label, "已完成")
+        XCTAssertEqual(AgentTaskRecord.Status.failed.label, "失败")
+    }
+
+    func testAggregateStatusDegradedRules() {
+        func step(_ toolID: String, _ status: AgentTaskRecord.Status) -> AgentStepRecord {
+            AgentStepRecord(toolID: toolID, title: toolID, status: status)
+        }
+        // All noData stays noData, even in local-template mode.
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("profile", .noData), step("works", .noData)],
+                usedLocalTemplate: true),
+            .noData)
+        // Any degraded, or noData mixed with a real result, is degraded.
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("caption", .degraded)]),
+            .degraded)
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("model", .succeeded), step("profile", .noData)]),
+            .degraded)
+        // Failure and awaiting confirmation dominate.
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("model", .succeeded), step("nope", .failed)]),
+            .failed)
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("publishDraft", .awaitingConfirmation)]),
+            .awaitingConfirmation)
+        // Local-template success is at best degraded; model success is real.
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("favorites", .succeeded)],
+                usedLocalTemplate: true),
+            .degraded)
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("model", .succeeded), step("favorites", .succeeded)]),
+            .succeeded)
+        // Meta steps never decide the outcome; empty local run is degraded.
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(
+                stepRecords: [step("local", .degraded), step("works", .noData)],
+                usedLocalTemplate: true),
+            .noData)
+        XCTAssertEqual(
+            AgentTaskRecord.aggregateStatus(stepRecords: [], usedLocalTemplate: true),
+            .degraded)
+    }
+
+    @MainActor
+    func testDemoExcludedFromFavoriteStats() {
+        let store = makeCleanStore()
+        let samples = AppStore.sampleVideos()
+        let real = VideoItem(id: "real-1", title: "我的视频", author: "我",
+                             tags: ["日常"], source: .local, localFileName: "a.mp4")
+        store.videos = samples + [real]
+        store.favoriteIDs = [samples[0].id, real.id]
+        store.likedIDs = [samples[1].id]
+        XCTAssertTrue(samples.allSatisfy { $0.isDemo && $0.author.contains("示例") })
+        XCTAssertFalse(real.isDemo)
+        XCTAssertEqual(store.favoriteCountExcludingDemo, 1)
+        XCTAssertEqual(store.likedCountExcludingDemo, 0)
+        XCTAssertEqual(store.demoFavoriteCount, 1)
+        XCTAssertEqual(store.demoLikedCount, 1)
+
+        let douyin = makeOfflineDouyin()
+        let favorites = AgentToolRegistry.tool(id: "favorites")!
+        let mixed = favorites.runOutcome(store, douyin, "整理我的收藏", [:])
+        XCTAssertEqual(mixed.status, .succeeded)
+        XCTAssertTrue(mixed.text.contains("已排除示例 2 条"))
+
+        // Only demo favorites/likes left: noData, and it says so.
+        store.favoriteIDs = [samples[0].id]
+        store.likedIDs = [samples[1].id]
+        let demoOnly = favorites.runOutcome(store, douyin, "整理我的收藏", [:])
+        XCTAssertEqual(demoOnly.status, .noData)
+        XCTAssertTrue(demoOnly.text.contains("示例"))
+        XCTAssertEqual(store.favoriteCountExcludingDemo, 0)
+    }
+
+    @MainActor
+    func testToolOutcomeClassification() {
+        let store = makeCleanStore()
+        store.videos = AppStore.sampleVideos()
+        let douyin = makeOfflineDouyin()
+        func outcome(_ id: String, prompt: String = "",
+                     args: [String: String] = [:]) -> ToolOutcome {
+            AgentToolRegistry.tool(id: id)!.runOutcome(store, douyin, prompt, args)
+        }
+        XCTAssertEqual(outcome("profile").status, .noData)
+        XCTAssertEqual(outcome("works").status, .noData)
+        XCTAssertEqual(outcome("analyze").status, .noData)
+        XCTAssertEqual(outcome("local").status, .noData)
+        XCTAssertEqual(outcome("following").status, .noData)
+
+        // Summary of a demo sample: degraded, flagged, labelled 示例.
+        let summary = outcome("summary", prompt: "帮我总结这个视频")
+        XCTAssertEqual(summary.status, .degraded)
+        XCTAssertTrue(summary.usedDemoData)
+        XCTAssertTrue(summary.text.contains("示例"))
+
+        // Caption is always a local template; image prompts note no vision.
+        let caption = outcome("caption", prompt: "给这张图片写文案",
+                              args: ["topic": "图片文案"])
+        XCTAssertEqual(caption.status, .degraded)
+        XCTAssertTrue(caption.usedLocalTemplate)
+        XCTAssertTrue(caption.text.contains("没有视觉模型"))
+
+        // Draft creation really succeeds, and still says nothing was sent.
+        let draft = outcome("commentDraft", args: ["text": "写得好"])
+        XCTAssertEqual(draft.status, .succeeded)
+        XCTAssertTrue(draft.text.contains("不会假装已发送"))
+        XCTAssertEqual(store.drafts.count, 1)
+    }
+
+    func testOldAgentTaskRecordJSONDecodes() throws {
+        // v1.1.0 record: no stepRecords/modelName/usedModel/... keys at all.
+        let json = """
+        {"id":"t1","executionID":"e1","generation":2,"prompt":"旧任务",\
+        "steps":["第一步"],"status":"waitingConfirmation","createdAt":0}
+        """
+        let decoded = try JSONDecoder().decode(
+            AgentTaskRecord.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.status, .waitingConfirmation)
+        XCTAssertEqual(decoded.status.label, "等待确认")
+        XCTAssertTrue(decoded.stepRecords.isEmpty)
+        XCTAssertNil(decoded.modelName)
+        XCTAssertFalse(decoded.usedModel)
+        XCTAssertFalse(decoded.usedLocalTemplate)
+        XCTAssertNil(decoded.finishedAt)
+
+        // New records round-trip with structured steps intact.
+        var record = AgentTaskRecord(prompt: "新任务")
+        record.createdAt = Date(timeIntervalSinceReferenceDate: 1000)
+        record.status = .degraded
+        record.usedLocalTemplate = true
+        record.finishedAt = Date(timeIntervalSinceReferenceDate: 2000)
+        record.stepRecords = [AgentStepRecord(
+            id: "s1", toolID: "caption", title: "生成文案", status: .degraded,
+            resultSummary: "本地模板", usedLocalTemplate: true,
+            startedAt: Date(timeIntervalSinceReferenceDate: 1500),
+            finishedAt: Date(timeIntervalSinceReferenceDate: 1600))]
+        let data = try JSONEncoder().encode(record)
+        let roundtripped = try JSONDecoder().decode(AgentTaskRecord.self, from: data)
+        XCTAssertEqual(roundtripped, record)
+    }
+
+    @MainActor
+    func testNotificationDedup() {
+        let store = makeCleanStore()
+        let t0 = Date(timeIntervalSinceReferenceDate: 10_000)
+        store.notify(title: "Agent 任务无数据", body: "整理收藏", now: t0)
+        store.notify(title: "Agent 任务无数据", body: "整理收藏",
+                     now: t0.addingTimeInterval(60))
+        XCTAssertEqual(store.notifications.count, 1)
+        XCTAssertEqual(store.notifications[0].createdAt, t0.addingTimeInterval(60))
+        XCTAssertFalse(store.notifications[0].isRead)
+
+        // Read but still inside the window: still merges, back to unread.
+        store.notifications[0].isRead = true
+        store.notify(title: "Agent 任务无数据", body: "整理收藏",
+                     now: t0.addingTimeInterval(120))
+        XCTAssertEqual(store.notifications.count, 1)
+        XCTAssertFalse(store.notifications[0].isRead)
+
+        // Read and older than the window: a genuinely new entry.
+        store.notifications[0].isRead = true
+        store.notify(title: "Agent 任务无数据", body: "整理收藏",
+                     now: t0.addingTimeInterval(120 + AppStore.notificationDedupWindow + 1))
+        XCTAssertEqual(store.notifications.count, 2)
+
+        // Different body never merges.
+        store.notify(title: "Agent 任务无数据", body: "别的任务", now: t0)
+        XCTAssertEqual(store.notifications.count, 3)
+    }
+
+    @MainActor
+    func testDraftCRUD() {
+        let store = makeCleanStore()
+        var draft = Draft(kind: .publish, title: "初稿", body: "正文")
+        store.addDraft(draft)
+        XCTAssertEqual(store.drafts.count, 1)
+        XCTAssertEqual(store.draft(id: draft.id)?.title, "初稿")
+
+        draft.title = "改过的标题"
+        draft.body = "改过的正文"
+        XCTAssertTrue(store.updateDraft(draft))
+        XCTAssertEqual(store.drafts.count, 1)
+        XCTAssertEqual(store.draft(id: draft.id)?.title, "改过的标题")
+
+        let missing = Draft(kind: .comment, title: "不存在", body: "x")
+        XCTAssertFalse(store.updateDraft(missing))
+        XCTAssertEqual(store.drafts.count, 1)
+        XCTAssertFalse(store.deleteDraft(missing))
+
+        XCTAssertTrue(store.deleteDraft(draft))
+        XCTAssertTrue(store.drafts.isEmpty)
+        XCTAssertFalse(store.deleteDraft(draft))
+    }
+
+    @MainActor
+    func testLocalModeNoKeyTruthful() async throws {
+        let store = makeCleanStore()
+        try XCTSkipIf(
+            !AgentProviderClient.apiKey(for: store.selectedModel).isEmpty,
+            "本机已配置模型 Key，跳过无 Key 本地模式测试")
+        let samples = AppStore.sampleVideos()
+        store.videos = samples
+        store.favoriteIDs = [samples[0].id]
+        let engine = AgentEngine(store: store, douyin: makeOfflineDouyin())
+        XCTAssertEqual(engine.modelStatusText, "尚未配置模型")
+
+        engine.send("整理我的收藏")
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let task = try XCTUnwrap(store.agentTasks.last)
+        XCTAssertEqual(task.status, .noData)
+        XCTAssertFalse(task.usedModel)
+        XCTAssertNil(task.modelName)
+        XCTAssertTrue(task.usedLocalTemplate)
+        XCTAssertNotNil(task.finishedAt)
+        XCTAssertTrue(task.stepRecords.contains {
+            $0.toolID == "favorites" && $0.status == .noData
+        })
+        XCTAssertTrue(store.chatMessages.contains {
+            $0.text.contains("尚未配置模型，请先在设置中配置 API Key。")
+        })
+        XCTAssertEqual(store.notifications.first?.title, "Agent 任务无数据")
+        XCTAssertEqual(engine.modelStatusText, "尚未配置模型")
+        XCTAssertNotEqual(engine.statusText, "任务已完成")
+
+        // Local caption: degraded, still no model claimed.
+        engine.send("帮我写一条文案")
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        let captionTask = try XCTUnwrap(store.agentTasks.last)
+        XCTAssertEqual(captionTask.status, .degraded)
+        XCTAssertFalse(captionTask.usedModel)
+        XCTAssertNil(captionTask.modelName)
+        XCTAssertTrue(captionTask.stepRecords.contains {
+            $0.toolID == "caption" && $0.status == .degraded && $0.usedLocalTemplate
+        })
+        XCTAssertEqual(store.notifications.first?.title, "Agent 任务降级完成")
+    }
+
+    @MainActor
+    func testModelFailureStepRecorded() async {
+        let store = makeCleanStore()
+        let engine = AgentEngine(store: store, douyin: makeOfflineDouyin()) { _, _, _, _ in
+            throw NSError(domain: "Test", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "boom"])
+        }
+        XCTAssertEqual(engine.modelStatusText, "本地模板 · 未调用 AI 模型")
+        engine.send("分析我的作品")
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        let task = store.agentTasks.last
+        XCTAssertEqual(task?.status, .failed)
+        XCTAssertEqual(task?.usedModel, false)
+        XCTAssertNil(task?.modelName)
+        XCTAssertTrue(task?.stepRecords.contains {
+            $0.toolID == "model" && $0.status == .failed
+                && $0.errorMessage == "boom" && !$0.usedModel
+        } == true)
+        XCTAssertEqual(store.notifications.first?.title, "Agent 任务失败")
+        XCTAssertTrue(engine.modelStatusText.contains("失败"))
+    }
+
+    @MainActor
+    func testUnknownToolStepFailedAndModelRecorded() async {
+        let store = makeCleanStore()
+        var callCount = 0
+        let engine = AgentEngine(store: store, douyin: makeOfflineDouyin()) { _, messages, _, _ in
+            callCount += 1
+            if messages.contains(where: { $0.role == "tool" }) {
+                return .text("已处理")
+            }
+            return .toolCalls([ToolCallRequest(
+                id: "call-x", name: "noSuchTool", arguments: [:],
+                argumentsJSON: "{}")], assistantText: "")
+        }
+        engine.send("做点什么")
+        try? await Task.sleep(nanoseconds: 900_000_000)
+        XCTAssertEqual(callCount, 2)
+        let task = store.agentTasks.last
+        // The unknown-tool step failed, so the task is failed even though
+        // the model later replied; the model itself really was used.
+        XCTAssertEqual(task?.status, .failed)
+        XCTAssertEqual(task?.usedModel, true)
+        XCTAssertEqual(task?.modelName, store.selectedModel.model)
+        XCTAssertTrue(task?.stepRecords.contains {
+            $0.toolID == "noSuchTool" && $0.status == .failed
+                && $0.errorMessage != nil
+        } == true)
+        XCTAssertEqual(
+            engine.modelStatusText,
+            "\(store.selectedModel.provider.rawValue) / \(store.selectedModel.model)")
+    }
+
+    @MainActor
+    func testConfirmPendingUpdatesStepRecords() async {
+        let store = makeCleanStore()
+        let engine = AgentEngine(store: store, douyin: makeOfflineDouyin()) { _, messages, _, _ in
+            if messages.contains(where: { $0.role == "tool" }) {
+                return .text("完成")
+            }
+            return .toolCalls([ToolCallRequest(
+                id: "action-9", name: "publishDraft",
+                arguments: ["title": "标题"],
+                argumentsJSON: "{\"title\":\"标题\"}")], assistantText: "")
+        }
+        engine.send("帮我发布一个视频")
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(store.agentTasks.last?.status, .awaitingConfirmation)
+        XCTAssertNil(store.agentTasks.last?.finishedAt)
+        XCTAssertTrue(engine.confirmPending())
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        let task = store.agentTasks.last
+        XCTAssertEqual(task?.status, .succeeded)
+        XCTAssertNotNil(task?.finishedAt)
+        XCTAssertEqual(task?.usedModel, true)
+        // The awaiting step was updated in place to the real outcome.
+        XCTAssertTrue(task?.stepRecords.contains {
+            $0.toolID == "publishDraft" && $0.status == .succeeded
+                && $0.finishedAt != nil
+        } == true)
+        XCTAssertFalse(task?.stepRecords.contains {
+            $0.status.isAwaitingConfirmation
+        } == true)
+        XCTAssertFalse(engine.confirmPending())
+        XCTAssertEqual(store.drafts.count, 1)
+    }
+
+    func testMascotPlacementClampAndSnap() {
+        let container = CGSize(width: 390, height: 700)
+        let insets = EdgeInsets(top: 47, leading: 0, bottom: 34, trailing: 0)
+        let b = MascotPlacement.bounds(size: 56, container: container, safeInsets: insets)
+        XCTAssertGreaterThanOrEqual(b.minY, 47 + 52)
+        let clamped = MascotPlacement.clamp(point: CGPoint(x: 195, y: 0), size: 56,
+                                            container: container, safeInsets: insets)
+        XCTAssertEqual(clamped.y, b.minY, accuracy: 0.5)
+        let snappedLeft = MascotPlacement.snap(point: CGPoint(x: 60, y: 400), size: 56,
+                                               container: container, safeInsets: insets)
+        XCTAssertEqual(snappedLeft.x, b.minX, accuracy: 0.5)
+        let snappedRight = MascotPlacement.snap(point: CGPoint(x: 330, y: 400), size: 56,
+                                                container: container, safeInsets: insets)
+        XCTAssertEqual(snappedRight.x, b.maxX, accuracy: 0.5)
     }
 }

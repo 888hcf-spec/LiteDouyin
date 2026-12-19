@@ -289,7 +289,16 @@ struct VideoPageView: View {
 
     private var infoColumn: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("@\(video.author)").font(.headline).foregroundStyle(.white)
+            HStack(spacing: 6) {
+                Text("@\(video.author)").font(.headline).foregroundStyle(.white)
+                // 示例隔离：sample 源（等价 isDemo）明确标「示例」，
+                // 不与抖音真实作品混同。
+                if video.source == .sample {
+                    Text("示例").font(.caption2.bold()).foregroundStyle(.white)
+                        .padding(.horizontal, 7).padding(.vertical, 2)
+                        .background(Color.orange, in: Capsule())
+                }
+            }
             Text(video.title).font(.subheadline).foregroundStyle(.white)
                 .lineLimit(2)
             if !video.caption.isEmpty && video.caption != video.title {
@@ -309,8 +318,11 @@ struct VideoPageView: View {
             }
             .foregroundStyle(.white.opacity(0.9))
             // 计数口径：抖音作品的赞/评论数是抖音数据，本地点赞单独标注；
-            // 非抖音作品只有本地互动，计数仅在本机。
-            Text(video.source == .douyin ? "抖音数据 · ♥ 本地" : "本地互动")
+            // 非抖音作品只有本地互动，计数仅在本机；示例互动不计入
+            // 个人页喜欢/收藏计数。
+            Text(video.source == .sample
+                 ? "示例 · 本地互动（不计入喜欢/收藏）"
+                 : (video.source == .douyin ? "抖音数据 · ♥ 本地" : "本地互动"))
                 .font(.caption2).foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .glassCapsule()

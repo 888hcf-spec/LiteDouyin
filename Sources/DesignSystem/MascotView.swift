@@ -128,6 +128,74 @@ struct MascotView: View {
     }
 }
 
+/// Pure placement math for the draggable floating mascot. All points are
+/// mascot centers in the container's coordinate space. Bounds guarantee
+/// the mascot never enters the status / navigation bar area at the top,
+/// never covers the composer (or tab bar below it) at the bottom, and
+/// keeps an edge margin on both sides. Kept side-effect free so it can
+/// be unit-tested directly.
+struct MascotPlacement {
+    /// Gap kept between the mascot edge and the safe-area edges.
+    static let edgeMargin: CGFloat = 12
+    /// Navigation bar height reserved below the top safe inset, so the
+    /// mascot can never slide under the navigation / status bar.
+    static let navigationBarHeight: CGFloat = 52
+    /// Height reserved at the bottom for the composer, so the mascot
+    /// can never cover the input field or the send button. Callers add
+    /// extra height when a confirmation bar is also on screen.
+    static let bottomReservedHeight: CGFloat = 84
+
+    /// Allowed center range for a mascot of `size` inside `container`.
+    /// Degenerate containers (smaller than the reserved areas) collapse
+    /// to the container midpoint instead of producing inverted bounds.
+    static func bounds(size: CGFloat, container: CGSize, safeInsets: EdgeInsets,
+                       bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGRect {
+        let radius = size / 2
+        let minX = safeInsets.leading + edgeMargin + radius
+        let maxX = container.width - safeInsets.trailing - edgeMargin - radius
+        let minY = safeInsets.top + navigationBarHeight + edgeMargin + radius
+        let maxY = container.height - safeInsets.bottom - bottomReserved - radius
+        let x = maxX >= minX ? minX : container.width / 2
+        let y = maxY >= minY ? minY : container.height / 2
+        return CGRect(x: x, y: y,
+                      width: max(0, maxX - minX), height: max(0, maxY - minY))
+    }
+
+    /// Clamp a proposed center into the allowed bounds.
+    static func clamp(point: CGPoint, size: CGFloat, container: CGSize,
+                      safeInsets: EdgeInsets,
+                      bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGPoint {
+        let area = bounds(size: size, container: container,
+                          safeInsets: safeInsets, bottomReserved: bottomReserved)
+        return CGPoint(x: min(max(point.x, area.minX), area.maxX),
+                       y: min(max(point.y, area.minY), area.maxY))
+    }
+
+    /// Clamp, then snap horizontally to the nearest safe edge.
+    static func snap(point: CGPoint, size: CGFloat, container: CGSize,
+                     safeInsets: EdgeInsets,
+                     bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGPoint {
+        let area = bounds(size: size, container: container,
+                          safeInsets: safeInsets, bottomReserved: bottomReserved)
+        let clamped = clamp(point: point, size: size, container: container,
+                            safeInsets: safeInsets, bottomReserved: bottomReserved)
+        let snappedX = clamped.x < container.width / 2 ? area.minX : area.maxX
+        return CGPoint(x: snappedX, y: clamped.y)
+    }
+
+    /// Resting position: right safe edge, lower-middle of the chat area,
+    /// clear of the header, the suggestion buttons and the composer.
+    static func defaultPosition(size: CGFloat, container: CGSize,
+                                safeInsets: EdgeInsets,
+                                bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGPoint {
+        let area = bounds(size: size, container: container,
+                          safeInsets: safeInsets, bottomReserved: bottomReserved)
+        return clamp(point: CGPoint(x: area.maxX, y: container.height * 0.62),
+                     size: size, container: container,
+                     safeInsets: safeInsets, bottomReserved: bottomReserved)
+    }
+}
+
 struct DropletShape: Shape {
     func path(in rect: CGRect) -> Path {
         var p = Path()

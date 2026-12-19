@@ -45,6 +45,10 @@ struct VideoItem: Identifiable, Codable, Hashable {
     var isPlayable: Bool {
         !playURL.isEmpty || !localFileName.isEmpty
     }
+
+    /// True only for the built-in labelled sample streams. Demo items must
+    /// never be counted as the user's real likes / favorites / works.
+    var isDemo: Bool { source == .sample }
 }
 
 struct CommentItem: Identifiable, Codable, Hashable {
@@ -91,18 +95,81 @@ struct ChatMessage: Identifiable, Codable, Hashable {
     var createdAt: Date = Date()
 }
 
+/// One real execution step of an agent task. `usedModel` / `modelName` are
+/// only set after the model responder actually returned; local-template and
+/// demo-data steps are flagged as such instead of posing as model results.
+struct AgentStepRecord: Identifiable, Codable, Hashable {
+    var id: String = UUID().uuidString
+    var toolID: String
+    var title: String
+    var status: AgentTaskRecord.Status
+    var usedModel: Bool = false
+    var modelName: String? = nil
+    var resultSummary: String = ""
+    var usedLocalTemplate: Bool = false
+    var usedDemoData: Bool = false
+    var startedAt: Date = Date()
+    var finishedAt: Date? = nil
+    var errorMessage: String? = nil
+}
+
+extension AgentStepRecord {
+    enum CodingKeys: String, CodingKey {
+        case id, toolID, title, status, usedModel, modelName, resultSummary
+        case usedLocalTemplate, usedDemoData, startedAt, finishedAt, errorMessage
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        toolID = try c.decodeIfPresent(String.self, forKey: .toolID) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        status = try c.decodeIfPresent(AgentTaskRecord.Status.self, forKey: .status) ?? .running
+        usedModel = try c.decodeIfPresent(Bool.self, forKey: .usedModel) ?? false
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName)
+        resultSummary = try c.decodeIfPresent(String.self, forKey: .resultSummary) ?? ""
+        usedLocalTemplate = try c.decodeIfPresent(Bool.self, forKey: .usedLocalTemplate) ?? false
+        usedDemoData = try c.decodeIfPresent(Bool.self, forKey: .usedDemoData) ?? false
+        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
+        errorMessage = try c.decodeIfPresent(String.self, forKey: .errorMessage)
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(toolID, forKey: .toolID)
+        try c.encode(title, forKey: .title)
+        try c.encode(status, forKey: .status)
+        try c.encode(usedModel, forKey: .usedModel)
+        try c.encodeIfPresent(modelName, forKey: .modelName)
+        try c.encode(resultSummary, forKey: .resultSummary)
+        try c.encode(usedLocalTemplate, forKey: .usedLocalTemplate)
+        try c.encode(usedDemoData, forKey: .usedDemoData)
+        try c.encode(startedAt, forKey: .startedAt)
+        try c.encodeIfPresent(finishedAt, forKey: .finishedAt)
+        try c.encodeIfPresent(errorMessage, forKey: .errorMessage)
+    }
+}
+
 struct AgentTaskRecord: Identifiable, Codable, Hashable {
     enum Status: String, Codable {
-        case running, paused, waitingConfirmation, succeeded, failed, cancelled
+        // degraded / noData / awaitingConfirmation are the truthful
+        // outcomes; waitingConfirmation is kept so old records still decode.
+        case running, paused, waitingConfirmation, awaitingConfirmation
+        case succeeded, degraded, noData, failed, cancelled
         var label: String {
             switch self {
             case .running: return "执行中"
             case .paused: return "已暂停"
-            case .waitingConfirmation: return "等待确认"
+            case .waitingConfirmation, .awaitingConfirmation: return "等待确认"
             case .succeeded: return "已完成"
+            case .degraded: return "降级完成"
+            case .noData: return "无数据"
             case .failed: return "失败"
             case .cancelled: return "已取消"
             }
+        }
+        var isAwaitingConfirmation: Bool {
+            self == .awaitingConfirmation || self == .waitingConfirmation
         }
     }
     /// Unique task ID.
@@ -114,9 +181,51 @@ struct AgentTaskRecord: Identifiable, Codable, Hashable {
     /// state over a newer task (cancel race protection).
     var generation: Int = 0
     var prompt: String
+    /// Legacy human-readable step summaries, kept in sync with stepRecords.
     var steps: [String] = []
     var status: Status = .running
     var createdAt: Date = Date()
+    /// Structured per-step records (v1.1.1+; absent in old JSON).
+    var stepRecords: [AgentStepRecord] = []
+    /// Set only after a model responder actually returned a result.
+    var modelName: String? = nil
+    var usedModel: Bool = false
+    var usedLocalTemplate: Bool = false
+    var finishedAt: Date? = nil
+}
+
+extension AgentTaskRecord {
+    /// Truthful final status from real step outcomes. Meta steps
+    /// (toolID "local" / "system") never decide the outcome. All-noData
+    /// stays noData, any degraded (or a noData mixed with real results)
+    /// is degraded, any failure is failed, and a purely local-template
+    /// run is at best degraded — never a model-grade success.
+    static func aggregateStatus(stepRecords: [AgentStepRecord],
+                                usedLocalTemplate: Bool = false) -> Status {
+        let outcomes = stepRecords.filter {
+            $0.toolID != "local" && $0.toolID != "system"
+                && $0.status != .running && $0.status != .paused
+        }
+        if outcomes.contains(where: { $0.status.isAwaitingConfirmation }) {
+            return .awaitingConfirmation
+        }
+        if outcomes.contains(where: { $0.status == .cancelled }) {
+            return .cancelled
+        }
+        if outcomes.contains(where: { $0.status == .failed }) {
+            return .failed
+        }
+        if outcomes.isEmpty {
+            return usedLocalTemplate ? .degraded : .noData
+        }
+        if outcomes.allSatisfy({ $0.status == .noData }) {
+            return .noData
+        }
+        if outcomes.contains(where: { $0.status == .degraded || $0.status == .noData }) {
+            return .degraded
+        }
+        return usedLocalTemplate ? .degraded : .succeeded
+    }
 }
 
 /// A write action awaiting explicit user confirmation. Saved once with a
@@ -231,6 +340,7 @@ enum Format {
 extension AgentTaskRecord {
     enum CodingKeys: String, CodingKey {
         case id, executionID, generation, prompt, steps, status, createdAt
+        case stepRecords, modelName, usedModel, usedLocalTemplate, finishedAt
     }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -241,6 +351,12 @@ extension AgentTaskRecord {
         steps = try c.decodeIfPresent([String].self, forKey: .steps) ?? []
         status = try c.decodeIfPresent(Status.self, forKey: .status) ?? .running
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        // v1.1.1 fields: old records simply do not have these keys.
+        stepRecords = try c.decodeIfPresent([AgentStepRecord].self, forKey: .stepRecords) ?? []
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName)
+        usedModel = try c.decodeIfPresent(Bool.self, forKey: .usedModel) ?? false
+        usedLocalTemplate = try c.decodeIfPresent(Bool.self, forKey: .usedLocalTemplate) ?? false
+        finishedAt = try c.decodeIfPresent(Date.self, forKey: .finishedAt)
     }
 }
 
@@ -255,5 +371,10 @@ extension AgentTaskRecord {
         try c.encode(steps, forKey: .steps)
         try c.encode(status, forKey: .status)
         try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(stepRecords, forKey: .stepRecords)
+        try c.encodeIfPresent(modelName, forKey: .modelName)
+        try c.encode(usedModel, forKey: .usedModel)
+        try c.encode(usedLocalTemplate, forKey: .usedLocalTemplate)
+        try c.encodeIfPresent(finishedAt, forKey: .finishedAt)
     }
 }
