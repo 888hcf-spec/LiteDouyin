@@ -347,10 +347,12 @@ extension LiteDouyinTests {
         engine.send("帮我发布一个视频")
         try? await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertNotNil(engine.pendingAction)
-        XCTAssertTrue(await engine.confirmPending())
+        let confirmResult1 = await engine.confirmPending()
+        XCTAssertTrue(confirmResult1)
         try? await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertEqual(store.drafts.count, 1)
-        XCTAssertFalse(await engine.confirmPending())
+        let confirmResult2 = await engine.confirmPending()
+        XCTAssertFalse(confirmResult2)
         XCTAssertEqual(store.drafts.count, 1)
         XCTAssertTrue(store.chatMessages.contains(where: { $0.text.contains("多轮完成") }))
     }
@@ -529,13 +531,20 @@ extension LiteDouyinTests {
                      args: [String: String] = [:]) async -> ToolOutcome {
             await AgentToolRegistry.tool(id: id)!.runOutcome(store, douyin, prompt, args)
         }
-        XCTAssertEqual(await outcome("profile").status, .noData)
-        XCTAssertEqual(await outcome("works").status, .noData)
-        XCTAssertEqual(await outcome("analyze").status, .noData)
-        XCTAssertEqual(await outcome("local").status, .noData)
-        XCTAssertEqual(await outcome("following").status, .noData)
-        XCTAssertEqual(await outcome("syncDouyin").status, .noData)
-        XCTAssertEqual(await outcome("accountStatus").status, .noData)
+        let outcomeProfile = await outcome("profile")
+        XCTAssertEqual(outcomeProfile.status, .noData)
+        let outcomeWorks = await outcome("works")
+        XCTAssertEqual(outcomeWorks.status, .noData)
+        let outcomeAnalyze = await outcome("analyze")
+        XCTAssertEqual(outcomeAnalyze.status, .noData)
+        let outcomeLocal = await outcome("local")
+        XCTAssertEqual(outcomeLocal.status, .noData)
+        let outcomeFollowing = await outcome("following")
+        XCTAssertEqual(outcomeFollowing.status, .noData)
+        let outcomeSyncDouyin = await outcome("syncDouyin")
+        XCTAssertEqual(outcomeSyncDouyin.status, .noData)
+        let outcomeAccountStatus = await outcome("accountStatus")
+        XCTAssertEqual(outcomeAccountStatus.status, .noData)
 
         // Summary of a demo sample: degraded, flagged, labelled 示例.
         let summary = await outcome("summary", prompt: "帮我总结这个视频")
@@ -754,7 +763,8 @@ extension LiteDouyinTests {
         try? await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertEqual(store.agentTasks.last?.status, .awaitingConfirmation)
         XCTAssertNil(store.agentTasks.last?.finishedAt)
-        XCTAssertTrue(await engine.confirmPending())
+        let confirmResult3 = await engine.confirmPending()
+        XCTAssertTrue(confirmResult3)
         try? await Task.sleep(nanoseconds: 700_000_000)
         let task = store.agentTasks.last
         XCTAssertEqual(task?.status, .succeeded)
@@ -768,7 +778,8 @@ extension LiteDouyinTests {
         XCTAssertFalse(task?.stepRecords.contains {
             $0.status.isAwaitingConfirmation
         } == true)
-        XCTAssertFalse(await engine.confirmPending())
+        let confirmResult4 = await engine.confirmPending()
+        XCTAssertFalse(confirmResult4)
         XCTAssertEqual(store.drafts.count, 1)
     }
 

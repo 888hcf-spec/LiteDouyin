@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.4.1
+
+修复 v1.4.0 CI 测试编译失败（Bundle ID 不变，build 11）：
+
+- v1.4.0 构建失败、无 IPA，由 v1.4.1 取代。失败原因：`Tests/LiteDouyinTests.swift` 多处 `XCTAssert*(await ...)`，XCTest 断言 autoclosure 不支持并发。
+- 修复：11 处 await 结果先赋局部变量再断言（`confirmPending` 4 处、工具 `outcome` 7 处），全仓扫描同类模式无残留。功能与 v1.4.0 相同。
+
 ## v1.4.0
 
 抖音登录/作品流审计 P0 修复 + 多账号最小可用（叠加 v1.3.1，不回退；Bundle ID 不变，build 10）：
