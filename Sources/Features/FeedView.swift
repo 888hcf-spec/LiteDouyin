@@ -58,8 +58,12 @@ struct FeedView: View {
             } message: {
                 Text("抖音官方开放平台未开放推荐流/同城流接口。轻抖首页只播放：抖音授权作品、你导入的本地视频、手动添加的直链，以及明确标注的示例源。绝不冒充官方推荐。")
             }
-            .onAppear { loadCurrent() }
+            .onAppear { if store.selectedTab == 0 { loadCurrent() } }
             .onDisappear { player.pause() }
+            .onChange(of: store.selectedTab) { _, tab in
+                // Pages stay mounted under the custom tab bar.
+                if tab == 0 { loadCurrent() } else { player.pause() }
+            }
             .onChange(of: channel) { _, _ in
                 currentID = feedVideos.first?.id
                 loadCurrent()
@@ -87,7 +91,10 @@ struct FeedView: View {
             }
             .scrollTargetBehavior(.paging)
             .scrollPosition(id: $currentID)
-            .ignoresSafeArea()
+            // No ignoresSafeArea: pages live between the status bar and
+            // the custom tab bar, so top bar / description / progress
+            // can never slide under either (only the black backdrop
+            // behind the ZStack extends full-bleed).
         }
     }
 
@@ -102,7 +109,7 @@ struct FeedView: View {
                             }
                                 .font(.subheadline.weight(channel == ch ? .bold : .regular))
                                 .foregroundStyle(channel == ch ? Color.primary : Color.secondary)
-                                .padding(.horizontal, 12).padding(.vertical, 7)
+                                .padding(.horizontal, 12).frame(minHeight: 36)
                                 .background(channel == ch ? Color.primary.opacity(0.10) : Color.clear,
                                             in: Capsule())
                         }
@@ -112,13 +119,14 @@ struct FeedView: View {
                 }
                 Button { showChannelNote = true } label: {
                     Image(systemName: "info.circle").foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 36, height: 44).contentShape(Rectangle())
                 }
+                .accessibilityLabel("关于推荐流")
                 Spacer()
                 Button { showMessages = true } label: {
                     Image(systemName: "bell.fill")
                         .foregroundStyle(.white)
-                        .padding(10)
-                        .glassCircle()
+                        .frame(width: 44, height: 44).glassCircle()
                         .overlay(alignment: .topTrailing) {
                             if store.unreadCount > 0 {
                                 Circle().fill(Theme.like).frame(width: 9, height: 9)
@@ -127,12 +135,13 @@ struct FeedView: View {
                 }
                 Button { showAddLink = true } label: {
                     Image(systemName: "link")
-                        .foregroundStyle(.white).padding(10).glassCircle()
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44).glassCircle()
                 }
                 Button { showPublish = true } label: {
                     Image(systemName: "plus")
                         .font(.headline).foregroundStyle(.white)
-                        .padding(11).glassCapsule(tint: Theme.accent)
+                        .frame(width: 48, height: 44).glassCapsule(tint: Theme.accent)
                 }
                 .accessibilityLabel("发布")
             }
@@ -198,18 +207,17 @@ struct VideoPageView: View {
             if isCurrent && video.isPlayable {
                 // 缓冲时先垫封面占位，播起来后播放层淡入盖住封面。
                 if player.isBuffering {
-                    CoverView(video: video).ignoresSafeArea()
+                    CoverView(video: video)
                 }
                 PlayerLayerView(player: player.player)
-                    .ignoresSafeArea()
                     .opacity(player.isBuffering ? 0 : 1)
                     .animation(.easeInOut(duration: 0.25), value: player.isBuffering)
             } else {
-                CoverView(video: video).ignoresSafeArea()
+                CoverView(video: video)
             }
             LinearGradient(colors: [.clear, .black.opacity(0.55)],
                            startPoint: .center, endPoint: .bottom)
-                .ignoresSafeArea()
+                .allowsHitTesting(false)
 
             if isCurrent && player.isBuffering && video.isPlayable && player.loadError.isEmpty {
                 ProgressView()
@@ -259,7 +267,7 @@ struct VideoPageView: View {
                 .padding(.horizontal, 14)
                 progressBar
                     .padding(.horizontal, 14)
-                    .padding(.bottom, 10)
+                    .padding(.top, 4).padding(.bottom, 8)
             }
         }
         .contentShape(Rectangle())
@@ -327,11 +335,11 @@ struct VideoPageView: View {
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .glassCapsule()
         }
-        .frame(maxWidth: 300, alignment: .leading)
+        .frame(maxWidth: 262, alignment: .leading)
     }
 
     private var actionRail: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 10) {
             VStack(spacing: 4) {
                 AvatarView(urlString: video.avatarURL, name: video.author, size: 48)
                 Button {
@@ -387,10 +395,13 @@ struct VideoPageView: View {
     }
     private func railLabel(icon: String, tint: Color, label: String) -> some View {
         VStack(spacing: 3) {
-            Image(systemName: icon).font(.system(size: 30)).foregroundStyle(tint)
+            Image(systemName: icon).font(.system(size: 28)).foregroundStyle(tint)
                 .shadow(color: .black.opacity(0.4), radius: 4)
             Text(label).font(.caption2).foregroundStyle(.white)
+                .lineLimit(1).minimumScaleFactor(0.8)
         }
+        .frame(width: 52, height: 52)
+        .contentShape(Rectangle())
     }
 
     private var progressBar: some View {

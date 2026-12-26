@@ -96,6 +96,15 @@ struct ProfileView: View {
             .sheet(isPresented: $showSettings) { SettingsView() }
             .sheet(isPresented: $showToolbox) { ToolboxView() }
             .sheet(isPresented: $showMessages) { MessagesView() }
+            .onAppear {
+                // CI screenshots: -initialSheet settings|messages|drafts
+                switch AppStore.launchArgumentValue("-initialSheet") {
+                case "settings": showSettings = true
+                case "messages": showMessages = true
+                case "drafts": tab = 4
+                default: break
+                }
+            }
         }
     }
 

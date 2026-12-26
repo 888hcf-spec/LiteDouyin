@@ -118,7 +118,7 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text("1.1.0").foregroundStyle(.secondary)
+                        Text(AppVersion.display()).foregroundStyle(.secondary)
                     }
                     Text("轻抖是独立开发的第三方客户端，与抖音及字节跳动无隶属关系。无广告、无广告 SDK；AI 模型由用户自备 API Key。开源许可见仓库 README。")
                         .font(.caption).foregroundStyle(.secondary)

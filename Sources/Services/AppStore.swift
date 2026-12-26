@@ -25,7 +25,24 @@ final class AppStore: ObservableObject {
     @Published var accountNamespace: String = "guest"
     @Published var modelConfigs: [ModelConfig] = ModelConfig.defaults()
     @Published var selectedModelID: String = ""
-    @Published var selectedTab: Int = 0
+    @Published var selectedTab: Int = AppStore.initialTabFromLaunchArguments()
+
+    /// CI screenshot support: `simctl launch <id> -initialTab 2` opens that
+    /// tab. Absent/invalid values fall back to 首页 (0). No effect in normal use.
+    nonisolated static func initialTabFromLaunchArguments(
+        _ arguments: [String] = ProcessInfo.processInfo.arguments) -> Int {
+        guard let index = arguments.firstIndex(of: "-initialTab"),
+              index + 1 < arguments.count,
+              let tab = Int(arguments[index + 1]), (0...3).contains(tab) else { return 0 }
+        return tab
+    }
+
+    nonisolated static func launchArgumentValue(
+        _ name: String, _ arguments: [String] = ProcessInfo.processInfo.arguments) -> String? {
+        guard let index = arguments.firstIndex(of: name),
+              index + 1 < arguments.count else { return nil }
+        return arguments[index + 1]
+    }
     @AppStorage("appearance") var appearanceRaw: String = "system"
 
     var appearance: ColorScheme? {

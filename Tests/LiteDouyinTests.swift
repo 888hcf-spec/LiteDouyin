@@ -775,4 +775,91 @@ extension LiteDouyinTests {
                                                 container: container, safeInsets: insets)
         XCTAssertEqual(snappedRight.x, b.maxX, accuracy: 0.5)
     }
+
+    // MARK: - v1.1.3 real-device UI fixes
+
+    @MainActor func testMascotManagerStaysBelowAgentHeader() {
+        // iPhone 13 logical size; overlay safe insets are ~0 because the
+        // navigation bar already consumed them.
+        let container = CGSize(width: 390, height: 720)
+        let insets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+        let manager = MascotPositionManager()
+        let bottom = MascotPlacement.bottomReservedHeight
+        // Dragging hard to the top-left can never enter the header band.
+        _ = manager.dragChanged(translation: CGSize(width: -500, height: -900),
+                                container: container, safeInsets: insets,
+                                bottomReserved: bottom)
+        let dragged = manager.currentPoint(container: container, safeInsets: insets,
+                                           bottomReserved: bottom)
+        let minCenterY = MascotPlacement.agentTopReservedHeight
+            + MascotPlacement.edgeMargin + manager.size / 2
+        XCTAssertGreaterThanOrEqual(dragged.y, minCenterY - 0.5)
+        XCTAssertGreaterThanOrEqual(dragged.x,
+                                    MascotPlacement.edgeMargin + manager.size / 2 - 0.5)
+        // Release snaps to a safe edge, still below the header.
+        let wasTap = manager.dragEnded(translation: CGSize(width: -500, height: -900),
+                                       container: container, safeInsets: insets,
+                                       bottomReserved: bottom)
+        XCTAssertFalse(wasTap)
+        let snapped = manager.currentPoint(container: container, safeInsets: insets,
+                                           bottomReserved: bottom)
+        XCTAssertEqual(snapped.x,
+                       MascotPlacement.edgeMargin + manager.size / 2, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(snapped.y, minCenterY - 0.5)
+        // Bottom bound keeps it clear of composer + tab bar zone.
+        _ = manager.dragChanged(translation: CGSize(width: 0, height: 2000),
+                                container: container, safeInsets: insets,
+                                bottomReserved: bottom)
+        let low = manager.currentPoint(container: container, safeInsets: insets,
+                                       bottomReserved: bottom)
+        XCTAssertLessThanOrEqual(low.y + manager.size / 2,
+                                 container.height - bottom + 0.5)
+        _ = manager.dragEnded(translation: CGSize(width: 0, height: 2000),
+                              container: container, safeInsets: insets,
+                              bottomReserved: bottom)
+    }
+
+    @MainActor func testMascotManagerTapAndReset() {
+        let container = CGSize(width: 390, height: 720)
+        let insets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
+        let manager = MascotPositionManager()
+        let start = manager.currentPoint(container: container, safeInsets: insets,
+                                         bottomReserved: MascotPlacement.bottomReservedHeight)
+        _ = manager.dragChanged(translation: CGSize(width: 2, height: 2),
+                                container: container, safeInsets: insets,
+                                bottomReserved: MascotPlacement.bottomReservedHeight)
+        let wasTap = manager.dragEnded(translation: CGSize(width: 2, height: 2),
+                                       container: container, safeInsets: insets,
+                                       bottomReserved: MascotPlacement.bottomReservedHeight)
+        XCTAssertTrue(wasTap)
+        XCTAssertEqual(manager.currentPoint(container: container, safeInsets: insets,
+                                            bottomReserved: MascotPlacement.bottomReservedHeight),
+                       start)
+        manager.resetToDefault()
+        XCTAssertNil(manager.point)
+        XCTAssertFalse(manager.isDragging)
+    }
+
+    func testAppVersionReadsBundleInfo() {
+        let info: [String: Any] = ["CFBundleShortVersionString": "9.8.7",
+                                   "CFBundleVersion": "42"]
+        XCTAssertEqual(AppVersion.marketing(info: info), "9.8.7")
+        XCTAssertEqual(AppVersion.build(info: info), "42")
+        XCTAssertEqual(AppVersion.display(info: info), "9.8.7 (42)")
+        XCTAssertEqual(AppVersion.display(info: nil), "未知 (未知)")
+        XCTAssertEqual(AppVersion.marketing(info: ["CFBundleShortVersionString": "  "]),
+                       "未知")
+    }
+
+    func testInitialTabLaunchArgument() {
+        XCTAssertEqual(AppStore.initialTabFromLaunchArguments(["app"]), 0)
+        XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
+            ["app", "-initialTab", "2"]), 2)
+        XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
+            ["app", "-initialTab", "9"]), 0)
+        XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
+            ["app", "-initialTab"]), 0)
+        XCTAssertEqual(AppStore.launchArgumentValue(
+            "-initialSheet", ["app", "-initialSheet", "drafts"]), "drafts")
+    }
 }

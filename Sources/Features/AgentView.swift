@@ -27,9 +27,10 @@ struct AgentView: View {
     /// programmatically, so a cold start (or returning to this tab) never
     /// pops the keyboard.
     @FocusState private var inputFocused: Bool
-    /// Floating mascot center; nil means "default safe position".
-    @State private var mascotPoint: CGPoint?
-    @State private var mascotDragStart: CGPoint?
+    /// Floating mascot placement (bounds / snap / visibility) is owned
+    /// by MascotPositionManager, not ad-hoc view state.
+    @StateObject private var mascotManager = MascotPositionManager()
+    @State private var showModelSettings = false
 
     private let suggestions = [
         "分析我最近十条作品的数据",
@@ -55,13 +56,13 @@ struct AgentView: View {
             // the send / suggestion / confirmation controls. It is not
             // rendered at all while the task-records sheet is open.
             .overlay {
-                if !showTasks {
+                if !showTasks && !showModelSettings && !inputFocused
+                    && store.selectedTab == 2 {
                     floatingMascot
                 }
             }
             .navigationTitle("Agent")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar(.visible, for: .tabBar)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showTasks = true } label: {
@@ -74,6 +75,18 @@ struct AgentView: View {
                 }
             }
             .sheet(isPresented: $showTasks) { TaskRecordsView() }
+            .sheet(isPresented: $showModelSettings, onDismiss: {
+                agent.refreshModelStatusText()
+            }) {
+                NavigationStack {
+                    ModelSettingsView()
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") { showModelSettings = false }
+                            }
+                        }
+                }
+            }
             .onChange(of: photoItem) { _, item in
                 guard let item else { return }
                 Task { await handleAttachment(item) }
@@ -82,17 +95,25 @@ struct AgentView: View {
                 if shown { inputFocused = false }
             }
             .onAppear {
-                // Returning to this tab restores the mascot to its
-                // default safe position; focus is left untouched (false).
-                mascotPoint = nil
-                mascotDragStart = nil
+                // Cold start / first appearance: mascot at its default
+                // safe position, keyboard stays closed (focus untouched).
+                mascotManager.resetToDefault()
+                agent.refreshModelStatusText()
             }
-            .onDisappear {
-                // Tab switch / page leave: drop the keyboard and reset
-                // the floating mascot so it cannot reappear mid-screen.
-                inputFocused = false
-                mascotPoint = nil
-                mascotDragStart = nil
+            .onChange(of: store.selectedTab) { _, tab in
+                // Pages stay mounted under the custom tab bar, so tab
+                // switches arrive here instead of onDisappear: leaving
+                // Agent drops the keyboard; returning never re-focuses
+                // and re-checks the mascot position.
+                if tab != 2 {
+                    inputFocused = false
+                    mascotManager.resetToDefault()
+                } else {
+                    agent.refreshModelStatusText()
+                }
+            }
+            .onChange(of: inputFocused) { _, focused in
+                mascotManager.isSuppressed = focused || showTasks
             }
         }
     }
@@ -130,6 +151,21 @@ struct AgentView: View {
             .padding(.horizontal, 14).padding(.vertical, 8)
             .glassCapsule()
             .padding(.horizontal, 16)
+            if !agent.isModelConfigured && !agent.isRunning {
+                Button {
+                    inputFocused = false
+                    showModelSettings = true
+                } label: {
+                    Label("尚未配置模型 · 前往设置 API Key", systemImage: "key.fill")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 12).padding(.vertical, 7)
+                        .glassCapsule(tint: Theme.accent)
+                }
+                .accessibilityHint("打开模型设置填写 API Key；不配置也可使用本地工具")
+                Text("未配置时只用本地工具，结果会标注「本地模板 · 未调用 AI 模型」。")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center).padding(.horizontal, 24)
+            }
             if !agent.lastError.isEmpty {
                 HStack(spacing: 8) {
                     Text(agent.lastError).font(.caption).foregroundStyle(.orange)
@@ -147,60 +183,53 @@ struct AgentView: View {
         .padding(.top, 6).padding(.bottom, 8)
     }
 
-    /// Draggable floating mascot (56pt). A single DragGesture with
-    /// minimumDistance 0 distinguishes tap from drag by translation:
-    /// under 8pt is a tap and only shows the status note (never sends);
-    /// beyond that it drags, clamped to the safe bounds, and snaps to
-    /// the nearest safe edge with a spring on release.
+    /// Draggable floating mascot (52pt), placement owned by
+    /// MascotPositionManager: confined to the band below the header
+    /// (agentTopReservedHeight) and above the composer, snapped to the
+    /// left/right safe edge on release, hidden while typing or while a
+    /// sheet is open. A tap only shows the status hint — never sends.
+    /// The gesture is attached to the mascot alone, so it cannot steal
+    /// taps from controls underneath elsewhere on screen.
     private var floatingMascot: some View {
         GeometryReader { geo in
-            let size: CGFloat = 56
             let bottomReserved = agent.pendingAction != nil
                 ? MascotPlacement.bottomReservedHeight + 84
                 : MascotPlacement.bottomReservedHeight
-            let current = MascotPlacement.clamp(
-                point: mascotPoint ?? MascotPlacement.defaultPosition(
-                    size: size, container: geo.size, safeInsets: geo.safeAreaInsets,
-                    bottomReserved: bottomReserved),
-                size: size, container: geo.size, safeInsets: geo.safeAreaInsets,
+            let current = mascotManager.currentPoint(
+                container: geo.size, safeInsets: geo.safeAreaInsets,
                 bottomReserved: bottomReserved)
-            MascotView(state: agent.state, size: size)
+            MascotView(state: agent.state, size: mascotManager.size)
                 .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                .frame(width: 56, height: 56)
+                .contentShape(Circle())
                 .position(current)
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            if mascotDragStart == nil { mascotDragStart = current }
-                            guard let start = mascotDragStart else { return }
-                            mascotPoint = MascotPlacement.clamp(
-                                point: CGPoint(x: start.x + value.translation.width,
-                                               y: start.y + value.translation.height),
-                                size: size, container: geo.size,
+                            mascotManager.dragChanged(
+                                translation: value.translation,
+                                container: geo.size,
                                 safeInsets: geo.safeAreaInsets,
                                 bottomReserved: bottomReserved)
                         }
                         .onEnded { value in
-                            let start = mascotDragStart ?? current
-                            mascotDragStart = nil
-                            let distance = hypot(value.translation.width,
-                                                 value.translation.height)
-                            if distance < 8 {
+                            let wasTap = mascotManager.dragEnded(
+                                translation: value.translation,
+                                container: geo.size,
+                                safeInsets: geo.safeAreaInsets,
+                                bottomReserved: bottomReserved)
+                            if wasTap {
                                 // Tap: status hint only, never agent.send.
-                                mascotPoint = start
                                 speechNote = agent.statusText
-                            } else {
-                                withAnimation(.spring(response: 0.35,
-                                                      dampingFraction: 0.8)) {
-                                    mascotPoint = MascotPlacement.snap(
-                                        point: mascotPoint ?? current,
-                                        size: size, container: geo.size,
-                                        safeInsets: geo.safeAreaInsets,
-                                        bottomReserved: bottomReserved)
-                                }
                             }
                         }
                 )
                 .accessibilityHint("可拖动，点击查看当前状态")
+                .onChange(of: geo.size) { _, _ in
+                    mascotManager.reclamp(container: geo.size,
+                                          safeInsets: geo.safeAreaInsets,
+                                          bottomReserved: bottomReserved)
+                }
         }
     }
 
@@ -284,72 +313,94 @@ struct AgentView: View {
         .padding(.horizontal, 14).padding(.bottom, 8)
     }
 
+    /// Two-row composer. Row 1 is the text field alone (full width);
+    /// row 2 gives attachment / microphone / dismiss-keyboard / send
+    /// their own fixed 44pt slots, so the dismiss button can never
+    /// squeeze against or cover mic/send (iPhone 13 report). The whole
+    /// composer sits in the page VStack above the custom tab bar, which
+    /// rides above the keyboard via safeAreaInset — the composer ends
+    /// up directly above the tab bar / keyboard, nothing overlaps, and
+    /// no keyboard safe area is ignored anywhere.
     private var composer: some View {
-        HStack(spacing: 10) {
-            PhotosPicker(selection: $photoItem, matching: .any(of: [.videos, .images])) {
-                Image(systemName: "paperclip")
-                    .font(.headline).padding(10).glassCircle()
-                    .foregroundStyle(.primary)
-            }
-            .accessibilityLabel("添加附件")
+        VStack(spacing: 6) {
             TextField("和 小轻 说点什么…", text: $input, axis: .vertical)
                 .lineLimit(1...4)
                 .focused($inputFocused)
+                .submitLabel(.send)
+                .onSubmit { sendCurrentInput() }
                 .padding(.horizontal, 14).padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .glassRounded(radius: 22)
-            if inputFocused {
-                Button { inputFocused = false } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.headline).padding(10).glassCircle()
+            HStack(spacing: 8) {
+                PhotosPicker(selection: $photoItem,
+                             matching: .any(of: [.videos, .images])) {
+                    Image(systemName: "paperclip")
+                        .font(.headline)
+                        .frame(width: 44, height: 44).glassCircle()
                         .foregroundStyle(.primary)
                 }
+                .accessibilityLabel("添加附件")
+                Button { toggleSpeech() } label: {
+                    Image(systemName: speech.isRecording ? "stop.circle.fill" : "mic.fill")
+                        .font(.headline)
+                        .foregroundStyle(speech.isRecording ? Color.red : Color.primary)
+                        .frame(width: 44, height: 44).glassCircle()
+                }
+                .accessibilityLabel("语音输入")
+                Spacer(minLength: 0)
+                // Fixed slot inside the composer (not floating): always
+                // present so layout never shifts; disabled while the
+                // keyboard is already down.
+                Button { inputFocused = false } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.headline)
+                        .frame(width: 44, height: 44).glassCircle()
+                        .foregroundStyle(inputFocused ? Color.primary : Color.secondary)
+                }
+                .disabled(!inputFocused)
                 .accessibilityLabel("收起键盘")
-                .transition(.opacity)
-            }
-            Button {
-                toggleSpeech()
-            } label: {
-                Image(systemName: speech.isRecording ? "stop.circle.fill" : "mic.fill")
-                    .font(.headline)
-                    .foregroundStyle(speech.isRecording ? Color.red : Color.primary)
-                    .padding(10).glassCircle()
-            }
-            .accessibilityLabel("语音输入")
-            if agent.isRunning {
-                Button { agent.isPaused ? agent.resumeRunning() : agent.pauseRunning() } label: {
-                    Image(systemName: agent.isPaused ? "play.fill" : "pause.fill")
-                        .foregroundStyle(.primary).padding(10).glassCircle()
+                if agent.isRunning {
+                    Button {
+                        agent.isPaused ? agent.resumeRunning() : agent.pauseRunning()
+                    } label: {
+                        Image(systemName: agent.isPaused ? "play.fill" : "pause.fill")
+                            .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44).glassCircle()
+                    }
+                    .accessibilityLabel(agent.isPaused ? "恢复任务" : "暂停任务")
+                    Button { agent.cancelRunning() } label: {
+                        Image(systemName: "stop.fill")
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(Color.red, in: Circle())
+                    }
+                    .accessibilityLabel("停止任务")
+                } else {
+                    Button { sendCurrentInput() } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.headline.bold()).foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .background(input.trimmingCharacters(in: .whitespaces).isEmpty
+                                        ? Color.secondary : Theme.accent, in: Circle())
+                    }
+                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityLabel("发送")
                 }
-                .accessibilityLabel(agent.isPaused ? "恢复任务" : "暂停任务")
-                Button { agent.cancelRunning() } label: {
-                    Image(systemName: "stop.fill")
-                        .foregroundStyle(.white).padding(11)
-                        .background(Color.red, in: Circle())
-                }
-                .accessibilityLabel("停止任务")
-            } else {
-                Button {
-                    // The one and only send path: explicit tap on the
-                    // send button with non-empty text. Focus is left as
-                    // is (keyboard stays up for follow-ups) and is never
-                    // programmatically re-gained after sending.
-                    let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return }
-                    input = ""
-                    agent.send(text)
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.headline.bold()).foregroundStyle(.white)
-                        .padding(11)
-                        .background(input.trimmingCharacters(in: .whitespaces).isEmpty
-                                    ? Color.secondary : Theme.accent, in: Circle())
-                }
-                .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
-                .accessibilityLabel("发送")
             }
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .animation(.easeInOut(duration: 0.2), value: inputFocused)
+        .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    /// The one and only send path: explicit send-button tap (or return
+    /// key) with non-empty text. Focus is left as-is and never
+    /// programmatically re-gained after sending.
+    private func sendCurrentInput() {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !agent.isRunning else { return }
+        input = ""
+        agent.send(text)
     }
 
     private func toggleSpeech() {

@@ -194,7 +194,9 @@ struct PlayerLayerView: UIViewRepresentable {
     func makeUIView(context: Context) -> PlayerUIView {
         let view = PlayerUIView()
         view.playerLayer.player = player
-        view.playerLayer.videoGravity = .resizeAspectFill
+        // Letterbox, never stretch/crop: portrait video fits the
+        // container by height, landscape by width (iPhone 13 report).
+        view.playerLayer.videoGravity = .resizeAspect
         view.backgroundColor = .black
         return view
     }

@@ -144,16 +144,24 @@ struct MascotPlacement {
     /// can never cover the input field or the send button. Callers add
     /// extra height when a confirmation bar is also on screen.
     static let bottomReservedHeight: CGFloat = 84
+    /// Height reserved at the top inside the Agent page content: mascot
+    /// header (92pt mascot + status capsule) plus navigation title zone.
+    /// The overlay's GeometryReader safe insets are ~0 (the navigation
+    /// bar already consumed them), so without this reservation the old
+    /// bounds let the mascot slide over the title / intro / suggestions
+    /// (iPhone 13 screen-recording report).
+    static let agentTopReservedHeight: CGFloat = 248
 
     /// Allowed center range for a mascot of `size` inside `container`.
     /// Degenerate containers (smaller than the reserved areas) collapse
     /// to the container midpoint instead of producing inverted bounds.
     static func bounds(size: CGFloat, container: CGSize, safeInsets: EdgeInsets,
-                       bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGRect {
+                       bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight,
+                       topReserved: CGFloat = MascotPlacement.navigationBarHeight) -> CGRect {
         let radius = size / 2
         let minX = safeInsets.leading + edgeMargin + radius
         let maxX = container.width - safeInsets.trailing - edgeMargin - radius
-        let minY = safeInsets.top + navigationBarHeight + edgeMargin + radius
+        let minY = safeInsets.top + topReserved + edgeMargin + radius
         let maxY = container.height - safeInsets.bottom - bottomReserved - radius
         let x = maxX >= minX ? minX : container.width / 2
         let y = maxY >= minY ? minY : container.height / 2
@@ -164,9 +172,11 @@ struct MascotPlacement {
     /// Clamp a proposed center into the allowed bounds.
     static func clamp(point: CGPoint, size: CGFloat, container: CGSize,
                       safeInsets: EdgeInsets,
-                      bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGPoint {
+                      bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight,
+                      topReserved: CGFloat = MascotPlacement.navigationBarHeight) -> CGPoint {
         let area = bounds(size: size, container: container,
-                          safeInsets: safeInsets, bottomReserved: bottomReserved)
+                          safeInsets: safeInsets, bottomReserved: bottomReserved,
+                          topReserved: topReserved)
         return CGPoint(x: min(max(point.x, area.minX), area.maxX),
                        y: min(max(point.y, area.minY), area.maxY))
     }
@@ -174,11 +184,14 @@ struct MascotPlacement {
     /// Clamp, then snap horizontally to the nearest safe edge.
     static func snap(point: CGPoint, size: CGFloat, container: CGSize,
                      safeInsets: EdgeInsets,
-                     bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGPoint {
+                     bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight,
+                      topReserved: CGFloat = MascotPlacement.navigationBarHeight) -> CGPoint {
         let area = bounds(size: size, container: container,
-                          safeInsets: safeInsets, bottomReserved: bottomReserved)
+                          safeInsets: safeInsets, bottomReserved: bottomReserved,
+                          topReserved: topReserved)
         let clamped = clamp(point: point, size: size, container: container,
-                            safeInsets: safeInsets, bottomReserved: bottomReserved)
+                            safeInsets: safeInsets, bottomReserved: bottomReserved,
+                            topReserved: topReserved)
         let snappedX = clamped.x < container.width / 2 ? area.minX : area.maxX
         return CGPoint(x: snappedX, y: clamped.y)
     }
@@ -187,12 +200,15 @@ struct MascotPlacement {
     /// clear of the header, the suggestion buttons and the composer.
     static func defaultPosition(size: CGFloat, container: CGSize,
                                 safeInsets: EdgeInsets,
-                                bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight) -> CGPoint {
+                                bottomReserved: CGFloat = MascotPlacement.bottomReservedHeight,
+                      topReserved: CGFloat = MascotPlacement.navigationBarHeight) -> CGPoint {
         let area = bounds(size: size, container: container,
-                          safeInsets: safeInsets, bottomReserved: bottomReserved)
-        return clamp(point: CGPoint(x: area.maxX, y: container.height * 0.62),
+                          safeInsets: safeInsets, bottomReserved: bottomReserved,
+                          topReserved: topReserved)
+        return clamp(point: CGPoint(x: area.maxX, y: container.height * 0.68),
                      size: size, container: container,
-                     safeInsets: safeInsets, bottomReserved: bottomReserved)
+                     safeInsets: safeInsets, bottomReserved: bottomReserved,
+                     topReserved: topReserved)
     }
 }
 
@@ -220,5 +236,97 @@ struct MouthArc: Shape {
         p.addArc(center: CGPoint(x: rect.midX, y: rect.minY),
                  radius: rect.width / 2, startAngle: .degrees(15), endAngle: .degrees(165), clockwise: false)
         return p
+    }
+}
+
+
+/// Single owner of floating-mascot placement state: drag bounds, edge
+/// snapping, and visibility (hidden while a sheet is open, while typing,
+/// or while another tab is active). Views feed it the measured container
+/// geometry; all math delegates to the pure `MascotPlacement` functions
+/// so the rules stay unit-testable. The mascot only ever rests snapped
+/// to the left/right safe edge inside the reserved band below the Agent
+/// header and above the composer — it cannot cover the status bar,
+/// navigation title, intro text, suggestion buttons, input field or
+/// tab bar, and tapping it never sends a message.
+@MainActor
+final class MascotPositionManager: ObservableObject {
+    /// Current center; nil means "default safe position".
+    @Published private(set) var point: CGPoint?
+    @Published private(set) var isDragging = false
+    /// True while a sheet/modal is presented or the keyboard is up.
+    @Published var isSuppressed = false
+
+    let size: CGFloat = 52
+    private var dragStart: CGPoint?
+
+    func currentPoint(container: CGSize, safeInsets: EdgeInsets,
+                      bottomReserved: CGFloat) -> CGPoint {
+        MascotPlacement.clamp(
+            point: point ?? MascotPlacement.defaultPosition(
+                size: size, container: container, safeInsets: safeInsets,
+                bottomReserved: bottomReserved,
+                topReserved: MascotPlacement.agentTopReservedHeight),
+            size: size, container: container, safeInsets: safeInsets,
+            bottomReserved: bottomReserved,
+            topReserved: MascotPlacement.agentTopReservedHeight)
+    }
+
+    /// Re-clamp after rotation / resize / tab return / keyboard change.
+    func reclamp(container: CGSize, safeInsets: EdgeInsets,
+                 bottomReserved: CGFloat) {
+        guard container.width > 0, container.height > 0 else { return }
+        point = currentPoint(container: container, safeInsets: safeInsets,
+                             bottomReserved: bottomReserved)
+    }
+
+    func resetToDefault() {
+        point = nil
+        dragStart = nil
+        isDragging = false
+    }
+
+    /// Returns true when the gesture ended as a tap (< 8pt movement).
+    @discardableResult
+    func dragChanged(translation: CGSize, container: CGSize,
+                     safeInsets: EdgeInsets, bottomReserved: CGFloat) -> CGPoint {
+        if dragStart == nil {
+            dragStart = currentPoint(container: container, safeInsets: safeInsets,
+                                     bottomReserved: bottomReserved)
+            isDragging = true
+        }
+        guard let start = dragStart else {
+            return currentPoint(container: container, safeInsets: safeInsets,
+                                bottomReserved: bottomReserved)
+        }
+        point = MascotPlacement.clamp(
+            point: CGPoint(x: start.x + translation.width,
+                           y: start.y + translation.height),
+            size: size, container: container, safeInsets: safeInsets,
+            bottomReserved: bottomReserved,
+            topReserved: MascotPlacement.agentTopReservedHeight)
+        return point ?? start
+    }
+
+    /// Ends the drag: tap restores the start point, drag snaps to edge.
+    /// Returns true for a tap (caller may show a status hint only).
+    @discardableResult
+    func dragEnded(translation: CGSize, container: CGSize,
+                   safeInsets: EdgeInsets, bottomReserved: CGFloat) -> Bool {
+        let start = dragStart ?? currentPoint(container: container,
+                                              safeInsets: safeInsets,
+                                              bottomReserved: bottomReserved)
+        dragStart = nil
+        isDragging = false
+        let distance = hypot(translation.width, translation.height)
+        if distance < 8 {
+            point = start
+            return true
+        }
+        point = MascotPlacement.snap(
+            point: point ?? start, size: size, container: container,
+            safeInsets: safeInsets, bottomReserved: bottomReserved,
+            topReserved: MascotPlacement.agentTopReservedHeight)
+        return false
     }
 }

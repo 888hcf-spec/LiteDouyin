@@ -3,30 +3,48 @@ import UIKit
 
 /// Four-tab root: 首页 / 搜索 / Agent / 我的. Publishing lives on the feed
 /// as a floating glass button so the tab bar stays minimal.
+///
+/// The tab bar is custom (not TabView) on purpose: iOS covers the system
+/// tab bar with the keyboard, which made tab switching impossible while
+/// typing in Agent (iPhone 13 real-device report). Here the bar lives in
+/// a bottom `safeAreaInset`, so when the keyboard rises the bar rides
+/// directly above the keyboard — always visible and tappable — and the
+/// page content (including the Agent composer) shrinks above it. No view
+/// ignores the keyboard safe area. When the keyboard dismisses, the bar
+/// returns to its normal position above the home indicator.
+///
+/// All four pages stay mounted (opacity + hit-testing toggled) so scroll
+/// position, composer text and player state survive tab switches; pages
+/// observe `store.selectedTab` to pause playback / drop focus when hidden.
 struct RootView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var douyin: DouyinManager
 
+    private struct TabItem: Identifiable {
+        let id: Int
+        let title: String
+        let icon: String
+    }
+
+    private let tabs = [
+        TabItem(id: 0, title: "首页", icon: "play.rectangle.fill"),
+        TabItem(id: 1, title: "搜索", icon: "magnifyingglass"),
+        TabItem(id: 2, title: "Agent", icon: "sparkles"),
+        TabItem(id: 3, title: "我的", icon: "person.crop.circle.fill")
+    ]
+
+    /// Tab bar content height (excluding the home-indicator safe area,
+    /// which the safeAreaInset container adds automatically).
+    static let tabBarHeight: CGFloat = 56
+
     var body: some View {
-        TabView(selection: $store.selectedTab) {
-            FeedView()
-                .tabItem { Label("首页", systemImage: "play.rectangle.fill") }
-                .tag(0)
-            SearchView()
-                .tabItem { Label("搜索", systemImage: "magnifyingglass") }
-                .tag(1)
-            AgentView()
-                .tabItem { Label("Agent", systemImage: "sparkles") }
-                .tag(2)
-            ProfileView()
-                .tabItem { Label("我的", systemImage: "person.crop.circle.fill") }
-                .tag(3)
-                .badge(store.unreadCount)
+        ZStack {
+            page(0) { FeedView() }
+            page(1) { SearchView() }
+            page(2) { AgentView() }
+            page(3) { ProfileView() }
         }
-        // Switching tabs always drops the keyboard first, so it can
-        // never linger over (or block) the tab bar / next page. No view
-        // here ignores the safe area, so the tab bar stays reachable
-        // while the keyboard is up.
+        .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
         .onChange(of: store.selectedTab) { _, _ in
             UIApplication.shared.sendAction(
                 #selector(UIResponder.resignFirstResponder),
@@ -35,6 +53,54 @@ struct RootView: View {
         .onAppear { syncAccountNamespace() }
         .onChange(of: douyin.openID) { _, _ in syncAccountNamespace() }
         .onChange(of: douyin.loginState) { _, _ in syncAccountNamespace() }
+    }
+
+    @ViewBuilder
+    private func page<Content: View>(_ tab: Int,
+                                     @ViewBuilder content: () -> Content) -> some View {
+        let active = store.selectedTab == tab
+        content()
+            .opacity(active ? 1 : 0)
+            .allowsHitTesting(active)
+            .accessibilityHidden(!active)
+            .zIndex(active ? 1 : 0)
+    }
+
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            ForEach(tabs) { tab in
+                Button {
+                    guard store.selectedTab != tab.id else { return }
+                    store.selectedTab = tab.id
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: tab.icon)
+                            .font(.system(size: 21))
+                            .overlay(alignment: .topTrailing) {
+                                if tab.id == 3 && store.unreadCount > 0 {
+                                    Text("\(min(store.unreadCount, 99))")
+                                        .font(.caption2.bold()).foregroundStyle(.white)
+                                        .padding(.horizontal, 5).padding(.vertical, 1)
+                                        .background(Color.red, in: Capsule())
+                                        .offset(x: 14, y: -6)
+                                }
+                            }
+                        Text(tab.title).font(.caption2)
+                    }
+                    .foregroundStyle(store.selectedTab == tab.id
+                                     ? Theme.accent : Color.secondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: Self.tabBarHeight)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+                .accessibilityAddTraits(store.selectedTab == tab.id ? .isSelected : [])
+            }
+        }
+        .padding(.horizontal, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) { Divider() }
     }
 
     /// Local data isolation: logged-in account data lives in its own

@@ -77,6 +77,9 @@ final class AgentEngine: ObservableObject {
         refreshModelStatusText()
     }
 
+    /// Whether the selected model has an API key (UI entry-point state).
+    var isModelConfigured: Bool { hasModelKey }
+
     private var hasModelKey: Bool {
         hasInjectedResponder
             || !AgentProviderClient.apiKey(for: store.selectedModel).isEmpty

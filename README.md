@@ -2,9 +2,9 @@
 
 原生 SwiftUI 的第三方短视频客户端 + AI Agent。无广告、无广告 SDK，iPhone 优先、iPad 自适应，iOS 17+，iOS 26+ 使用 Apple 官方 Liquid Glass API（`.glassEffect` / `GlassEffectContainer`），低版本回退系统材质。
 
-当前源码版本为 **v1.1.1**（`project.yml` 的 `MARKETING_VERSION`）；是否已发布以 GitHub 上的 `v1.1.1` tag 与 Releases 为准，未打 tag 前不要把源码版本当作已发布版本，真机验证状态以实际测试记录为准。
+当前源码版本为 **v1.1.3**（`project.yml` 的 `MARKETING_VERSION`）；是否已发布以 GitHub 上的 `v1.1.3` tag 与 Releases 为准，未打 tag 前不要把源码版本当作已发布版本，真机验证状态以实际测试记录为准。
 
-> 设计预览（非真机截图）见 Release 附件 `preview.png`，由仓库内 `make_icon.py` 程序化生成；App Icon 同为原创程序化绘制（液态玻璃水滴 + 播放三角）。CI 另附模拟器首页截图 artifact（tag 发布时附到 Release），模拟器截图同样不等于真机验证。
+> 设计预览（非真机截图）见 Release 附件 `preview.png`，由仓库内 `make_icon.py` 程序化生成；App Icon 同为原创程序化绘制（液态玻璃水滴 + 播放三角）。CI 另附模拟器多页截图（首页/Agent/我的/设置/草稿）artifact（tag 发布时附到 Release），模拟器截图同样不等于真机验证。
 
 ## 功能
 
