@@ -75,11 +75,12 @@ jobs:
           fi
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Generate app icon & preview (original, programmatic)
+      - name: Generate app icon & preview (Swift + Core Graphics)
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow
-          python3 make_icon.py
+          # v1.3.1 起图标由原生 Swift/Core Graphics 脚本绘制；
+          # 失败直接报错，不静默回退旧图（make_icon.py 仅留作参考）。
+          swift tools/render_icon.swift
           ls -lh Sources/Assets.xcassets/AppIcon.appiconset/icon-1024.png docs/preview.png
 
       - name: Install XcodeGen
@@ -365,10 +366,17 @@ jobs:
           shoot profile -initialTab 3 -appearance dark
           shoot settings -initialTab 3 -initialSheet settings -appearance dark
           shoot drafts -initialTab 3 -initialSheet drafts -appearance dark
+          # v1.4.0: login entry (profile, logged out) / settings Douyin
+          # authorization section / authorized-works feed empty state.
+          shoot login -initialTab 3 -appearance dark
+          shoot settings-douyin -initialTab 3 -initialSheet settings -initialSettingsSection douyin -appearance dark
+          shoot feed-authorized-empty -initialTab 0 -initialFeedChannel authorized -appearance dark
           shoot home-light -initialTab 0 -appearance light
           shoot messages-light -initialTab 2 -appearance light
           shoot agent-light -initialTab 2 -initialAgent 1 -appearance light
           shoot settings-light -initialTab 3 -initialSheet settings -appearance light
+          shoot settings-douyin-light -initialTab 3 -initialSheet settings -initialSettingsSection douyin -appearance light
+          shoot feed-authorized-empty-light -initialTab 0 -initialFeedChannel authorized -appearance light
           ls -lh build/screenshots/
 
       - name: Upload IPA artifact
