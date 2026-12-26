@@ -51,13 +51,13 @@ struct ProfileView: View {
                     .padding(.horizontal, 14)
                     if tab == 1 || tab == 2 {
                         Text("喜欢/收藏计数不含示例视频；示例仍会显示在下方并标「示例」。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(LDTheme.textSecondary)
                             .padding(.horizontal, 14)
                     }
                     if tab == 4 {
                         draftsList
                     } else if currentList.isEmpty {
-                        Text(emptyText).font(.subheadline).foregroundStyle(.secondary)
+                        Text(emptyText).font(.subheadline).foregroundStyle(LDTheme.textSecondary)
                             .padding(.vertical, 28)
                     } else {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 3),
@@ -69,9 +69,9 @@ struct ProfileView: View {
                                         .overlay(alignment: .topLeading) {
                                             if video.source == .sample {
                                                 Text("示例").font(.caption2.bold())
-                                                    .foregroundStyle(.white)
+                                                    .foregroundStyle(LDTheme.textOnVideo)
                                                     .padding(.horizontal, 6).padding(.vertical, 2)
-                                                    .background(Color.orange, in: Capsule())
+                                                    .background(LDTheme.sampleBadge, in: Capsule())
                                                     .padding(4)
                                             }
                                         }
@@ -85,6 +85,7 @@ struct ProfileView: View {
                 .padding(.bottom, 24)
             }
             .navigationTitle("我的")
+            .ldPage()
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showSettings = true } label: {
@@ -124,15 +125,16 @@ struct ProfileView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(douyin.profile?.nickname ?? "未登录抖音")
                     .font(.title3.bold())
+                    .foregroundStyle(LDTheme.textPrimary)
                 Text(douyin.profile?.signature.isEmpty == false
                      ? douyin.profile!.signature
                      : (douyin.isLoggedIn ? "已授权，资料同步中…" : "官方 OAuth 登录后显示真实资料"))
-                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    .font(.subheadline).foregroundStyle(LDTheme.textSecondary).lineLimit(2)
                 Label(douyin.loginState.label,
                       systemImage: douyin.loginState == .loggedIn
                         ? "checkmark.seal.fill" : "exclamationmark.circle")
                     .font(.caption)
-                    .foregroundStyle(douyin.loginState == .loggedIn ? .green : .orange)
+                    .foregroundStyle(douyin.loginState == .loggedIn ? LDTheme.success : LDTheme.warning)
             }
             Spacer()
         }
@@ -147,13 +149,13 @@ struct ProfileView: View {
             statItem(value: Format.compactNumber(works.reduce(0) { $0 + $1.likeCount }), label: "获赞")
         }
         .padding(.vertical, 10)
-        .glassRounded(radius: 18)
+        .ldCard(radius: 18)
         .padding(.horizontal, 14)
     }
     private func statItem(value: String, label: String) -> some View {
         VStack(spacing: 2) {
-            Text(value).font(.headline)
-            Text(label).font(.caption).foregroundStyle(.secondary)
+            Text(value).font(.headline).foregroundStyle(LDTheme.textPrimary)
+            Text(label).font(.caption).foregroundStyle(LDTheme.textSecondary)
         }
         .frame(maxWidth: .infinity)
     }
@@ -167,7 +169,7 @@ struct ProfileView: View {
                     Label(douyin.isSyncing ? "同步中…" : "同步账号数据", systemImage: "arrow.triangle.2.circlepath")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.ldPrimary)
                 .disabled(douyin.isSyncing)
                 Button("退出", role: .destructive) {
                     let namespace = douyin.openID
@@ -176,7 +178,7 @@ struct ProfileView: View {
                     store.switchAccount(namespace: "guest")
                     store.notify(title: "已退出抖音授权", body: "本地凭证与该账号本地数据已清除。")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.ldSecondary(tint: LDTheme.accentPink))
             } else {
                 Button {
                     douyin.startAuthorization()
@@ -184,7 +186,7 @@ struct ProfileView: View {
                     Label("登录抖音（官方授权）", systemImage: "person.badge.key.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.ldPrimary)
             }
         }
         .padding(.horizontal, 14)
@@ -194,6 +196,7 @@ struct ProfileView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Label("账号数据中心", systemImage: "server.rack").font(.headline)
+                    .foregroundStyle(LDTheme.textPrimary)
                 Spacer()
                 NavigationLink("能力矩阵") { CapabilityMatrixView() }
                     .font(.subheadline)
@@ -206,38 +209,38 @@ struct ProfileView: View {
                     state: "本地数据 · 喜欢 \(likedCountExcludingDemo) · 收藏 \(favoriteCountExcludingDemo)（不含示例）")
             if let sync = douyin.lastSync {
                 Text("最后同步：\(Format.date(sync))（缓存，非实时）")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
             if !douyin.lastError.isEmpty {
-                Text(douyin.lastError).font(.caption).foregroundStyle(.orange)
+                Text(douyin.lastError).font(.caption).foregroundStyle(LDTheme.warning)
             }
             if !syncMessage.isEmpty {
-                Text(syncMessage).font(.caption).foregroundStyle(.secondary)
+                Text(syncMessage).font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
             HStack(spacing: 10) {
                 Button { showToolbox = true } label: {
                     Label("视频工具箱", systemImage: "wrench.and.screwdriver.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.ldSecondary)
                 Button { showMessages = true } label: {
                     Label("消息中心", systemImage: "bell.fill")
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.ldSecondary)
             }
         }
         .padding(14)
-        .glassRounded(radius: 18)
+        .ldCard(radius: 18)
         .padding(.horizontal, 14)
     }
 
     private func dataRow(title: String, state: String) -> some View {
         HStack {
-            Text(title).font(.subheadline)
+            Text(title).font(.subheadline).foregroundStyle(LDTheme.textPrimary)
             Spacer()
-            Text(state).font(.caption).foregroundStyle(.secondary)
-                .padding(.horizontal, 8).padding(.vertical, 3).glassCapsule()
+            Text(state).font(.caption).foregroundStyle(LDTheme.textSecondary)
+                .padding(.horizontal, 8).padding(.vertical, 3).ldChip()
         }
     }
 
@@ -245,28 +248,30 @@ struct ProfileView: View {
         VStack(spacing: 10) {
             if store.drafts.isEmpty {
                 Text("草稿箱是空的。发布页保存的草稿、Agent 生成的评论/私信草稿会出现在这里。")
-                    .font(.subheadline).foregroundStyle(.secondary)
+                    .font(.subheadline).foregroundStyle(LDTheme.textSecondary)
                     .multilineTextAlignment(.center).padding(.horizontal, 24).padding(.vertical, 20)
             }
             ForEach(store.drafts) { draft in
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text(draft.kind.label).font(.caption.bold())
-                            .padding(.horizontal, 8).padding(.vertical, 3).glassCapsule()
+                            .foregroundStyle(LDTheme.accentCyan)
+                            .padding(.horizontal, 8).padding(.vertical, 3).ldChip()
                         Text(draft.title).font(.headline).lineLimit(1)
+                            .foregroundStyle(LDTheme.textPrimary)
                         Spacer()
                         Button(role: .destructive) { store.deleteDraft(draft) } label: {
                             Image(systemName: "trash")
                         }
                     }
-                    Text(draft.body).font(.subheadline).foregroundStyle(.secondary)
+                    Text(draft.body).font(.subheadline).foregroundStyle(LDTheme.textSecondary)
                     if !draft.note.isEmpty {
-                        Text(draft.note).font(.caption).foregroundStyle(.orange)
+                        Text(draft.note).font(.caption).foregroundStyle(LDTheme.warning)
                     }
-                    Text(Format.date(draft.createdAt)).font(.caption2).foregroundStyle(.secondary)
+                    Text(Format.date(draft.createdAt)).font(.caption2).foregroundStyle(LDTheme.textTertiary)
                 }
                 .padding(12)
-                .glassRounded(radius: 16)
+                .ldCard()
                 .padding(.horizontal, 14)
             }
         }
@@ -287,12 +292,13 @@ struct CapabilityMatrixView: View {
         List {
             Section {
                 Text("基于抖音开放平台（open.douyin.com）官方能力。未开放的功能如实标注，轻抖不盗用 Cookie、不抓包伪造、不绕风控。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
             ForEach(CapabilityMatrix.all) { cap in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(cap.feature).font(.subheadline.bold())
+                            .foregroundStyle(LDTheme.textPrimary)
                         Spacer()
                         Text(cap.status.rawValue)
                             .font(.caption2.bold())
@@ -300,19 +306,20 @@ struct CapabilityMatrixView: View {
                             .padding(.horizontal, 8).padding(.vertical, 3)
                             .background(color(for: cap.status).opacity(0.14), in: Capsule())
                     }
-                    Text(cap.detail).font(.caption).foregroundStyle(.secondary)
+                    Text(cap.detail).font(.caption).foregroundStyle(LDTheme.textSecondary)
                 }
                 .padding(.vertical, 2)
             }
         }
+        .ldListPage()
         .navigationTitle("能力矩阵")
         .navigationBarTitleDisplayMode(.inline)
     }
     private func color(for status: CapabilityStatus) -> Color {
         switch status {
-        case .officialAPI, .authorized: return .green
-        case .localOnly: return Theme.accentDeep
-        case .unsupported: return .orange
+        case .officialAPI, .authorized: return LDTheme.success
+        case .localOnly: return LDTheme.accentCyan
+        case .unsupported: return LDTheme.warning
         }
     }
 }

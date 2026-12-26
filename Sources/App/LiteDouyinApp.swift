@@ -20,7 +20,7 @@ struct LiteDouyinApp: App {
                 .environmentObject(store)
                 .environmentObject(douyin)
                 .environmentObject(agent)
-                .preferredColorScheme(store.appearance)
+                .preferredColorScheme(LDAppearance.effectiveColorScheme(storedRaw: store.appearanceRaw))
                 .tint(Theme.accent)
         }
     }

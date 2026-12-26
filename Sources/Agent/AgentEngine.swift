@@ -23,6 +23,17 @@ import SwiftUI
 /// Concurrency: every run carries a generation token. Cancelling bumps the
 /// generation, so late callbacks from an old task cannot overwrite the
 /// state of a newer task.
+/// Truthful activity phase for the Agent status capsule. `thinking` is
+/// set only immediately before a real model request, `executing` only
+/// while a tool (or the dispatch into one) is really running, and the
+/// terminal phases come from the aggregate task status in finalizeTask.
+/// A fresh launch starts at `idle`, so a previous session's outcome is
+/// never presented as the current status.
+enum AgentCapsulePhase: Equatable {
+    case idle, thinking, executing, awaitingConfirmation
+    case succeeded, degraded, noData, failed, cancelled
+}
+
 @MainActor
 final class AgentEngine: ObservableObject {
     typealias ModelResponder = (ModelConfig, [AgentMessage], [AgentTool],
@@ -40,6 +51,12 @@ final class AgentEngine: ObservableObject {
     /// Saved write action awaiting confirmation (nil when none).
     @Published var pendingAction: PendingAction?
     @Published var lastError: String = ""
+    /// Capsule phase / current tool title / local-template flag of the
+    /// latest run, exposed for the status capsule (see AgentCapsulePhase).
+    @Published private(set) var capsulePhase: AgentCapsulePhase = .idle
+    @Published private(set) var currentStepTitle: String?
+    @Published private(set) var lastRunUsedLocalTemplate = false
+    @Published private(set) var lastRunUsedModel = false
 
     /// Back-compat summary for views.
     var pendingConfirmation: String? { pendingAction?.summary }
@@ -74,6 +91,9 @@ final class AgentEngine: ObservableObject {
         // Restore a still-pending action after relaunch (confirmation then
         // executes the saved action once, without model continuation).
         pendingAction = store.pendingActions.first(where: { $0.status == .pending })
+        if pendingAction != nil {
+            capsulePhase = .awaitingConfirmation
+        }
         refreshModelStatusText()
     }
 
@@ -135,6 +155,8 @@ final class AgentEngine: ObservableObject {
             finalizeTask(taskID: taskID, status: .failed)
             return false
         }
+        capsulePhase = .executing
+        currentStepTitle = tool.title
         let args = ToolCallingCodec.parseArgumentsJSON(action.argumentsJSON)
         let prompt = lastPrompt.isEmpty ? taskPrompt(taskID: taskID) : lastPrompt
         let startedAt = Date()
@@ -167,6 +189,8 @@ final class AgentEngine: ObservableObject {
         updateAwaitingStepStatus(taskID: action.taskID, toolID: action.toolName,
                                  status: .cancelled, summary: "用户已取消，未执行")
         setTaskStatus(taskID: action.taskID, status: .cancelled, finished: true)
+        capsulePhase = .cancelled
+        currentStepTitle = nil
         state = .idle
         statusText = "已取消"
         appendAssistant("已取消该动作，未执行任何写操作。")
@@ -183,6 +207,10 @@ final class AgentEngine: ObservableObject {
         }
         // Bump generation first: any late callback from the old task is
         // recognised as stale and dropped.
+        if isRunning {
+            capsulePhase = .cancelled
+            currentStepTitle = nil
+        }
         generation += 1
         currentTask?.cancel()
         currentTask = nil
@@ -223,6 +251,10 @@ final class AgentEngine: ObservableObject {
         let gen = generation
         isRunning = true
         isPaused = false
+        capsulePhase = .executing
+        currentStepTitle = nil
+        lastRunUsedLocalTemplate = false
+        lastRunUsedModel = false
         state = .thinking
         statusText = "正在思考"
         lastError = ""
@@ -243,6 +275,8 @@ final class AgentEngine: ObservableObject {
         let gen = generation
         isRunning = true
         isPaused = false
+        capsulePhase = .executing
+        currentStepTitle = nil
         state = .thinking
         statusText = "正在思考"
         currentTaskID = taskID
@@ -432,27 +466,38 @@ final class AgentEngine: ObservableObject {
             store.agentTasks[i].finishedAt =
                 status.isAwaitingConfirmation ? nil : Date()
             prompt = store.agentTasks[i].prompt
+            lastRunUsedLocalTemplate = store.agentTasks[i].usedLocalTemplate
+            lastRunUsedModel = store.agentTasks[i].usedModel
+        }
+        if !status.isAwaitingConfirmation {
+            currentStepTitle = nil
         }
         store.save()
         isRunning = false
         isPaused = false
         switch status {
         case .succeeded:
+            capsulePhase = .succeeded
             state = .success
             statusText = "任务已完成"
         case .degraded:
-            state = .idle
+            capsulePhase = .degraded
+            state = .degraded
             statusText = "降级完成"
         case .noData:
-            state = .idle
+            capsulePhase = .noData
+            state = .noData
             statusText = "无数据"
         case .failed:
+            capsulePhase = .failed
             state = .failure
             statusText = "任务执行失败"
         case .awaitingConfirmation, .waitingConfirmation:
+            capsulePhase = .awaitingConfirmation
             state = .waiting
             statusText = "正在等待确认"
         case .cancelled:
+            capsulePhase = .cancelled
             state = .idle
             statusText = "已取消"
         case .running, .paused:
@@ -505,6 +550,8 @@ final class AgentEngine: ObservableObject {
             await waitWhilePaused(generation: gen)
             guard isCurrent(gen) else { return }
             state = .thinking
+            capsulePhase = .thinking
+            currentStepTitle = nil
             statusText = stepIndex == 0 ? "正在思考" : "正在规划下一步（第 \(stepIndex + 1) 步）"
             modelStatusText = "正在调用 \(config.provider.rawValue) / \(config.model)"
             let startedAt = Date()
@@ -588,6 +635,8 @@ final class AgentEngine: ObservableObject {
                             continuation = (actionID: action.id, taskID: taskID,
                                             messages: messages, prompt: prompt)
                             state = .waiting
+                            capsulePhase = .awaitingConfirmation
+                            currentStepTitle = tool.title
                             statusText = "正在等待确认"
                             addStepRecord(
                                 AgentStepRecord(
@@ -600,6 +649,8 @@ final class AgentEngine: ObservableObject {
                             return
                         }
                         state = .working
+                        capsulePhase = .executing
+                        currentStepTitle = tool.title
                         statusText = "正在执行：\(tool.title)"
                         let toolStartedAt = Date()
                         let outcome = tool.runOutcome(store, douyin, prompt,
@@ -666,6 +717,8 @@ final class AgentEngine: ObservableObject {
                 store.addPendingAction(action)
                 pendingAction = action
                 state = .waiting
+                capsulePhase = .awaitingConfirmation
+                currentStepTitle = tool.title
                 statusText = "正在等待确认"
                 addStepRecord(
                     AgentStepRecord(
@@ -683,6 +736,8 @@ final class AgentEngine: ObservableObject {
                 return
             }
             state = .working
+            capsulePhase = .executing
+            currentStepTitle = tool.title
             statusText = "正在执行：\(tool.title)"
             let startedAt = Date()
             let outcome = tool.runOutcome(store, douyin, prompt, [:])

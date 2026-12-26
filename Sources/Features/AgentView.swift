@@ -1,19 +1,176 @@
 import SwiftUI
+import UIKit
 import PhotosUI
 import Speech
 import AVFoundation
 import UniformTypeIdentifiers
 
-/// Agent page: mascot on top center, liquid-glass status capsule, chat
-/// stream, composer with attachment + voice, and task execution records.
+// MARK: - Status capsule (pure, testable)
+
+/// Maps the agent's real execution state to the status-capsule text.
+/// Pure function of its input so the integrator can unit-test every
+/// branch. Truthfulness rules:
+/// - `thinking` text only when a model is configured *and* the engine is
+///   in the thinking phase (set only around a real model request);
+///   a local run never claims to be "thinking" with a model.
+/// - Tool execution shows the real current step title when known.
+/// - Terminal text comes from the aggregate task status: a local-template
+///   degraded finish is labelled as such, never as a model success.
+enum AgentStatusCapsule {
+    struct Input: Equatable {
+        var phase: AgentCapsulePhase = .idle
+        var isModelConfigured: Bool = false
+        var isRunning: Bool = false
+        var isPaused: Bool = false
+        var hasPendingAction: Bool = false
+        var currentStepTitle: String? = nil
+        var usedLocalTemplate: Bool = false
+        var usedModel: Bool = false
+    }
+
+    enum Tone: Equatable {
+        case neutral, active, waiting, success, degraded, failure
+    }
+
+    static func text(for input: Input) -> String {
+        if input.hasPendingAction || input.phase == .awaitingConfirmation {
+            return "等待你确认"
+        }
+        if input.isRunning && input.isPaused {
+            // Pause takes effect between steps; an in-flight request is
+            // not claimed to have halted.
+            return "已暂停（步间生效）"
+        }
+        if input.isRunning {
+            switch input.phase {
+            case .thinking:
+                return input.isModelConfigured
+                    ? "正在思考" : "本地模式 · 正在处理"
+            case .executing, .idle:
+                if let title = input.currentStepTitle?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !title.isEmpty {
+                    return "正在执行任务 · \(title)"
+                }
+                return "正在执行任务"
+            case .awaitingConfirmation:
+                return "等待你确认"
+            case .succeeded, .degraded, .noData, .failed, .cancelled:
+                // Stale terminal phase while a new run dispatches.
+                return "正在执行任务"
+            }
+        }
+        switch input.phase {
+        case .succeeded:
+            return "任务已完成"
+        case .degraded:
+            if input.usedLocalTemplate && !input.usedModel {
+                return "本地模式·降级完成"
+            }
+            return input.usedLocalTemplate ? "降级完成（含本地模板）" : "降级完成"
+        case .noData:
+            return "暂无可处理的数据"
+        case .failed:
+            return "执行失败"
+        case .cancelled:
+            return "已取消"
+        case .awaitingConfirmation:
+            return "等待你确认"
+        case .thinking, .executing, .idle:
+            return input.isModelConfigured ? "待机中" : "尚未配置模型"
+        }
+    }
+
+    static func tone(for input: Input) -> Tone {
+        if input.hasPendingAction || input.phase == .awaitingConfirmation {
+            return .waiting
+        }
+        if input.isRunning {
+            return input.isPaused ? .waiting : .active
+        }
+        switch input.phase {
+        case .succeeded: return .success
+        case .degraded, .noData: return .degraded
+        case .failed: return .failure
+        case .awaitingConfirmation: return .waiting
+        case .idle, .thinking, .executing, .cancelled: return .neutral
+        }
+    }
+}
+
+// MARK: - Quick actions
+
+/// One-tap shortcuts. Tapping only fills the composer (never sends,
+/// never executes); the subtitle and the post-tap hint state the real
+/// capability limits up front (official-API permission, local-only data,
+/// draft-only output), so nothing looks more executable than it is.
+private struct AgentQuickAction: Identifiable {
+    let id: String
+    let title: String
+    let limitation: String
+    let icon: String
+    let prompt: String
+    let hint: String
+
+    static let all: [AgentQuickAction] = [
+        AgentQuickAction(
+            id: "works", title: "分析最近作品",
+            limitation: "需授权同步作品 · video.list",
+            icon: "chart.bar.xaxis",
+            prompt: "分析我最近十条作品的数据",
+            hint: "已填入输入框。未授权同步作品时会如实说明无数据，不会编造播放量。"),
+        AgentQuickAction(
+            id: "caption", title: "生成视频文案",
+            limitation: "生成草稿 · 不会直接发布",
+            icon: "doc.text",
+            prompt: "帮我生成一条视频文案，主题是：",
+            hint: "已填入输入框，补上主题后点发送。生成的是文案草稿，不会直接发布。"),
+        AgentQuickAction(
+            id: "favorites", title: "整理收藏",
+            limitation: "仅轻抖本地收藏",
+            icon: "star",
+            prompt: "帮我把收藏整理成主题列表",
+            hint: "已填入输入框。抖音侧收藏列表官方未开放，只整理轻抖本地收藏与喜欢。"),
+        AgentQuickAction(
+            id: "video", title: "视频内容分析",
+            limitation: "需本地或已同步视频",
+            icon: "film",
+            prompt: "帮我总结这个视频：",
+            hint: "已填入输入框，可先点附件导入视频。当前没有视觉模型，不会假装看过画面。"),
+        AgentQuickAction(
+            id: "account", title: "抖音账号数据分析",
+            limitation: "需官方 OAuth 授权",
+            icon: "person.crop.circle",
+            prompt: "分析一下我的抖音账号",
+            hint: "已填入输入框。未用官方 OAuth 授权登录时，不会编造账号数据。"),
+        AgentQuickAction(
+            id: "advice", title: "运营建议",
+            limitation: "基于已同步作品数据",
+            icon: "lightbulb",
+            prompt: "根据我的作品数据给我运营建议",
+            hint: "已填入输入框。没有已同步作品数据时会如实说明，不会给假建议。")
+    ]
+}
+
+// MARK: - Agent page
+
+/// Agent page, Dots-style layout: navigation bar （小轻 + task records)
+/// → large mascot fixed at the visual centre → real-status capsule →
+/// intro / current task → quick actions / recent tasks / conversation →
+/// fixed two-row composer.
 ///
-/// Keyboard rules: focus is only ever gained by tapping the text field.
-/// Nothing auto-focuses on appear / on change, focus is never persisted,
-/// and there are three explicit ways to dismiss: the keyboard toolbar
-/// button, the chevron button in the composer, and tapping the chat area
-/// (plus interactive scroll dismissal). Sending is only triggered by the
-/// send button with non-empty text; suggestions and attachments only fill
-/// the composer for review.
+/// Appearance: fully semantic colours (systemBackground / primary /
+/// secondary / secondarySystemBackground …) so the page follows
+/// 跟随系统 / 浅色 / 深色 with no hard-coded black background or white
+/// text; glass is reserved for the capsule, buttons and floating cards.
+/// The blue mascot itself is unchanged across appearances.
+///
+/// Keyboard rules (unchanged): focus is only ever gained by tapping the
+/// text field; nothing auto-focuses on appear / tab return, focus is
+/// never persisted, and dismissal is via the keyboard toolbar, the
+/// composer's chevron, tapping the chat area, or interactive scrolling.
+/// Sending happens only via the send button with non-empty text; quick
+/// actions, suggestions, attachments and mascot taps never send.
 struct AgentView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var agent: AgentEngine
@@ -22,23 +179,46 @@ struct AgentView: View {
     @State private var showTasks = false
     @State private var photoItem: PhotosPickerItem?
     @StateObject private var speech = SpeechInput()
-    @State private var speechNote = ""
+    @State private var hintText = ""
     /// Composer focus. Deliberately not persisted and never set to true
     /// programmatically, so a cold start (or returning to this tab) never
     /// pops the keyboard.
     @FocusState private var inputFocused: Bool
-    /// Floating mascot placement (bounds / snap / visibility) is owned
-    /// by MascotPositionManager, not ad-hoc view state.
-    @StateObject private var mascotManager = MascotPositionManager()
     @State private var showModelSettings = false
 
-    private let suggestions = [
-        "分析我最近十条作品的数据",
-        "帮我把收藏整理成主题列表",
-        "帮我总结这个视频",
-        "帮我生成一条视频文案",
-        "分析一下我的抖音账号"
-    ]
+    private var capsuleInput: AgentStatusCapsule.Input {
+        AgentStatusCapsule.Input(
+            phase: agent.capsulePhase,
+            isModelConfigured: agent.isModelConfigured,
+            isRunning: agent.isRunning,
+            isPaused: agent.isPaused,
+            hasPendingAction: agent.pendingAction != nil,
+            currentStepTitle: agent.currentStepTitle,
+            usedLocalTemplate: agent.lastRunUsedLocalTemplate,
+            usedModel: agent.lastRunUsedModel)
+    }
+
+    private var capsuleText: String {
+        AgentStatusCapsule.text(for: capsuleInput)
+    }
+
+    private var capsuleDotColor: Color {
+        switch AgentStatusCapsule.tone(for: capsuleInput) {
+        case .neutral: return Color.secondary
+        case .active: return Theme.accentDeep
+        case .waiting: return Color.orange
+        case .success: return Color.green
+        case .degraded: return Color.orange
+        case .failure: return Color.red
+        }
+    }
+
+    /// Hero mascot shrinks while chatting / typing so the conversation
+    /// keeps the space; it is always centred, never floating/draggable.
+    private var mascotSize: CGFloat {
+        if inputFocused { return 76 }
+        return store.chatMessages.isEmpty ? 168 : 112
+    }
 
     var body: some View {
         NavigationStack {
@@ -50,20 +230,20 @@ struct AgentView: View {
                 }
                 composer
             }
-            // Floating mascot lives in an overlay above the chat stream,
-            // but MascotPlacement bounds keep it out of the navigation
-            // bar, the composer and the tab bar, so it can never cover
-            // the send / suggestion / confirmation controls. It is not
-            // rendered at all while the task-records sheet is open.
-            .overlay {
-                if !showTasks && !showModelSettings && !inputFocused
-                    && store.selectedTab == 2 {
-                    floatingMascot
-                }
-            }
-            .navigationTitle("Agent")
+            .background(Color(.systemBackground))
+            .navigationTitle("小轻")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        inputFocused = false
+                        showModelSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .accessibilityLabel("模型设置")
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showTasks = true } label: {
                         Label("任务记录", systemImage: "list.bullet.rectangle")
@@ -95,186 +275,245 @@ struct AgentView: View {
                 if shown { inputFocused = false }
             }
             .onAppear {
-                // Cold start / first appearance: mascot at its default
-                // safe position, keyboard stays closed (focus untouched).
-                mascotManager.resetToDefault()
+                // Cold start / first appearance: keyboard stays closed
+                // (focus untouched); refresh the truthful model status.
                 agent.refreshModelStatusText()
             }
             .onChange(of: store.selectedTab) { _, tab in
                 // Pages stay mounted under the custom tab bar, so tab
                 // switches arrive here instead of onDisappear: leaving
-                // Agent drops the keyboard; returning never re-focuses
-                // and re-checks the mascot position.
+                // Agent drops the keyboard; returning never re-focuses.
                 if tab != 2 {
                     inputFocused = false
-                    mascotManager.resetToDefault()
                 } else {
                     agent.refreshModelStatusText()
                 }
             }
-            .onChange(of: inputFocused) { _, focused in
-                mascotManager.isSuppressed = focused || showTasks
-            }
         }
     }
 
-    /// Status dot colour follows the real engine state: idle grey,
-    /// thinking/working (running) blue, waiting orange, success green,
-    /// failure red.
-    private var statusDotColor: Color {
-        switch agent.state {
-        case .idle: return .gray
-        case .thinking, .working: return .blue
-        case .waiting: return .orange
-        case .success: return .green
-        case .failure: return .red
+    // MARK: Header (mascot + capsule + intro / current task)
+
+    private var subtitleText: String? {
+        if agent.pendingAction != nil {
+            return "有动作等你确认，确认前不会执行任何写操作。"
         }
+        if agent.isRunning, let task = store.agentTasks.last {
+            return "正在处理：\(task.prompt)"
+        }
+        if store.chatMessages.isEmpty {
+            return agent.isModelConfigured
+                ? "我是小轻，你的视频运营 Agent。配置模型后可用 Tool Calling 多步规划；涉及发布/评论/私信的动作会先请你确认。"
+                : "我是小轻，你的视频运营 Agent。未配置模型时只用本地工具，结果会标注「本地模板 · 未调用 AI 模型」。"
+        }
+        return nil
     }
 
     private var mascotHeader: some View {
         VStack(spacing: 8) {
-            MascotView(state: agent.state, size: 92)
+            // Tap shows the status hint only — never sends a message.
+            Button {
+                hintText = agent.modelStatusText == capsuleText
+                    ? capsuleText
+                    : "\(capsuleText) · \(agent.modelStatusText)"
+            } label: {
+                MascotView(state: agent.state, size: mascotSize,
+                           isPaused: agent.isPaused)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("小轻，\(capsuleText)")
+            .accessibilityHint("点击查看当前状态，不会发送消息")
+
             HStack(spacing: 7) {
-                Circle().fill(statusDotColor)
+                Circle().fill(capsuleDotColor)
                     .frame(width: 8, height: 8)
-                if agent.isRunning {
+                if agent.isRunning && !agent.isPaused {
                     ProgressView().controlSize(.small)
                 }
-                Text(agent.statusText).font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                // Real model status from the engine (actual model in use,
-                // or local-template mode); never a permanent provider name.
-                Text("· \(agent.modelStatusText)")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text(capsuleText)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.primary)
                     .lineLimit(1)
             }
             .padding(.horizontal, 14).padding(.vertical, 8)
             .glassCapsule()
-            .padding(.horizontal, 16)
-            if !agent.isModelConfigured && !agent.isRunning {
-                Button {
-                    inputFocused = false
-                    showModelSettings = true
-                } label: {
-                    Label("尚未配置模型 · 前往设置 API Key", systemImage: "key.fill")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 12).padding(.vertical, 7)
-                        .glassCapsule(tint: Theme.accent)
+
+            if !inputFocused {
+                if agent.modelStatusText != capsuleText {
+                    Text(agent.modelStatusText)
+                        .font(.caption).foregroundStyle(Color.secondary)
+                        .lineLimit(1)
                 }
-                .accessibilityHint("打开模型设置填写 API Key；不配置也可使用本地工具")
-                Text("未配置时只用本地工具，结果会标注「本地模板 · 未调用 AI 模型」。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center).padding(.horizontal, 24)
-            }
-            if !agent.lastError.isEmpty {
-                HStack(spacing: 8) {
-                    Text(agent.lastError).font(.caption).foregroundStyle(.orange)
-                        .lineLimit(2)
-                    Button("重试") { agent.retryLast() }.font(.caption.bold())
+                if let subtitle = subtitleText {
+                    Text(subtitle)
+                        .font(.subheadline).foregroundStyle(Color.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .padding(.horizontal, 28)
                 }
-                .padding(.horizontal, 16)
-            }
-            if !speechNote.isEmpty {
-                Text(speechNote).font(.caption).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+                if !agent.isModelConfigured && !agent.isRunning {
+                    Button {
+                        inputFocused = false
+                        showModelSettings = true
+                    } label: {
+                        Label("尚未配置模型 · 前往设置 API Key",
+                              systemImage: "key.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.primary)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .glassCapsule(tint: Theme.accent)
+                    }
+                    .accessibilityHint("打开模型设置填写 API Key；不配置也可使用本地工具")
+                }
+                if !agent.lastError.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(agent.lastError).font(.caption)
+                            .foregroundStyle(Color.orange).lineLimit(2)
+                        Button("重试") { agent.retryLast() }
+                            .font(.caption.bold())
+                    }
                     .padding(.horizontal, 16)
+                }
+                if !hintText.isEmpty {
+                    Text(hintText).font(.caption)
+                        .foregroundStyle(Color.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                }
             }
         }
-        .padding(.top, 6).padding(.bottom, 8)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4).padding(.bottom, 10)
+        .animation(.easeInOut(duration: 0.25), value: mascotSize)
     }
 
-    /// Draggable floating mascot (52pt), placement owned by
-    /// MascotPositionManager: confined to the band below the header
-    /// (agentTopReservedHeight) and above the composer, snapped to the
-    /// left/right safe edge on release, hidden while typing or while a
-    /// sheet is open. A tap only shows the status hint — never sends.
-    /// The gesture is attached to the mascot alone, so it cannot steal
-    /// taps from controls underneath elsewhere on screen.
-    private var floatingMascot: some View {
-        GeometryReader { geo in
-            let bottomReserved = agent.pendingAction != nil
-                ? MascotPlacement.bottomReservedHeight + 84
-                : MascotPlacement.bottomReservedHeight
-            let current = mascotManager.currentPoint(
-                container: geo.size, safeInsets: geo.safeAreaInsets,
-                bottomReserved: bottomReserved)
-            MascotView(state: agent.state, size: mascotManager.size)
-                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
-                .frame(width: 56, height: 56)
-                .contentShape(Circle())
-                .position(current)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            mascotManager.dragChanged(
-                                translation: value.translation,
-                                container: geo.size,
-                                safeInsets: geo.safeAreaInsets,
-                                bottomReserved: bottomReserved)
+    // MARK: Quick actions / recent tasks
+
+    private func fillComposer(with action: AgentQuickAction) {
+        input = action.prompt
+        hintText = action.hint
+    }
+
+    private var quickActionGrid: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("快捷操作").font(.headline).foregroundStyle(Color.primary)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10),
+                                GridItem(.flexible(), spacing: 10)],
+                      spacing: 10) {
+                ForEach(AgentQuickAction.all) { action in
+                    Button { fillComposer(with: action) } label: {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Image(systemName: action.icon)
+                                .font(.headline)
+                                .foregroundStyle(Theme.accentDeep)
+                                .frame(width: 36, height: 36)
+                                .glassCircle()
+                            Text(action.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.primary)
+                                .lineLimit(1)
+                            Text(action.limitation)
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
-                        .onEnded { value in
-                            let wasTap = mascotManager.dragEnded(
-                                translation: value.translation,
-                                container: geo.size,
-                                safeInsets: geo.safeAreaInsets,
-                                bottomReserved: bottomReserved)
-                            if wasTap {
-                                // Tap: status hint only, never agent.send.
-                                speechNote = agent.statusText
-                            }
-                        }
-                )
-                .accessibilityHint("可拖动，点击查看当前状态")
-                .onChange(of: geo.size) { _, _ in
-                    mascotManager.reclamp(container: geo.size,
-                                          safeInsets: geo.safeAreaInsets,
-                                          bottomReserved: bottomReserved)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(Color(.secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 16,
+                                                         style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 16,
+                                                  style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.06),
+                                          lineWidth: 0.75))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("填入输入框，不会直接发送。\(action.limitation)")
                 }
+            }
         }
+    }
+
+    private var quickActionChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(AgentQuickAction.all) { action in
+                    Button(action.title) { fillComposer(with: action) }
+                        .font(.subheadline)
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, 12).padding(.vertical, 8)
+                        .glassCapsule()
+                        .accessibilityHint("填入输入框，不会直接发送。\(action.limitation)")
+                }
+            }
+            .padding(.horizontal, 2).padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private var recentTasksSection: some View {
+        if !store.agentTasks.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("最近任务").font(.headline)
+                        .foregroundStyle(Color.primary)
+                    Spacer()
+                    Button("查看全部") { showTasks = true }
+                        .font(.subheadline)
+                }
+                ForEach(Array(store.agentTasks.suffix(3).reversed())) { task in
+                    Button { showTasks = true } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: AgentStepPresentation.icon(task.status))
+                                .foregroundStyle(AgentStepPresentation.color(task.status))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(task.prompt)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                Text("\(task.status.label) · \(Format.date(task.createdAt)) · \(task.usedModel ? (task.modelName ?? "AI 模型") : "本地模板")")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                        .padding(12)
+                        .background(Color(.secondarySystemBackground),
+                                    in: RoundedRectangle(cornerRadius: 14,
+                                                         style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: Conversation + live task card
+
+    private var lastTaskStepCount: Int {
+        store.agentTasks.last?.stepRecords.count ?? 0
     }
 
     private var chatList: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 14) {
                     if store.chatMessages.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text("我是小轻，你的视频运营 Agent。")
-                                .font(.headline)
-                            Text("配置模型后我会用 Tool Calling 自主选工具、多步骤规划；没配置时用本地工具。涉及发布/评论/私信的动作会先请你确认，官方未开放的功能我会如实说明。")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                            ForEach(suggestions, id: \.self) { s in
-                                // Suggestions only fill the composer for
-                                // review; sending happens solely via the
-                                // send button, so a stray tap here (e.g.
-                                // while the keyboard shifts layout) can
-                                // never dispatch a task.
-                                Button(s) {
-                                    input = s
-                                    speechNote = "已填入输入框，确认后点发送。"
-                                }
-                                .font(.subheadline)
-                                .padding(.horizontal, 12).padding(.vertical, 8)
-                                .glassCapsule()
-                                .foregroundStyle(.primary)
-                            }
+                        quickActionGrid
+                        recentTasksSection
+                    } else {
+                        quickActionChips
+                        ForEach(store.chatMessages) { msg in
+                            messageBubble(msg).id(msg.id)
                         }
-                        .padding(16)
-                    }
-                    ForEach(store.chatMessages) { msg in
-                        HStack {
-                            if msg.role == .user { Spacer(minLength: 48) }
-                            Text(msg.text)
-                                .font(.body)
-                                .padding(.horizontal, 14).padding(.vertical, 10)
-                                .background(msg.role == .user
-                                            ? Theme.accent.opacity(0.22)
-                                            : Color.primary.opacity(0.06),
-                                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                .textSelection(.enabled)
-                            if msg.role != .user { Spacer(minLength: 48) }
+                        if let task = store.agentTasks.last {
+                            latestTaskCard(task).id("agent-latest-task")
                         }
-                        .id(msg.id)
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
@@ -289,29 +528,142 @@ struct AgentView: View {
                     withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
             }
+            .onChange(of: lastTaskStepCount) { _, _ in
+                if agent.isRunning || agent.pendingAction != nil {
+                    withAnimation {
+                        proxy.scrollTo("agent-latest-task", anchor: .bottom)
+                    }
+                }
+            }
+            .onChange(of: agent.pendingAction != nil) { _, pending in
+                if pending {
+                    withAnimation {
+                        proxy.scrollTo("agent-latest-task", anchor: .bottom)
+                    }
+                }
+            }
         }
+    }
+
+    @ViewBuilder
+    private func messageBubble(_ msg: ChatMessage) -> some View {
+        if msg.role == .system {
+            Text(msg.text)
+                .font(.caption).foregroundStyle(Color.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .textSelection(.enabled)
+        } else {
+            HStack {
+                if msg.role == .user { Spacer(minLength: 48) }
+                Text(msg.text)
+                    .font(.body)
+                    .foregroundStyle(msg.role == .user
+                                     ? Color.white : Color.primary)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(msg.role == .user
+                                ? Theme.accentDeep
+                                : Color(.secondarySystemBackground),
+                                in: RoundedRectangle(cornerRadius: 18,
+                                                     style: .continuous))
+                    .textSelection(.enabled)
+                if msg.role != .user { Spacer(minLength: 48) }
+            }
+        }
+    }
+
+    /// Live / latest task detail: real step records with honest status,
+    /// plus pause / cancel while running. The confirmation itself lives
+    /// in the fixed confirmation bar above the composer.
+    private func latestTaskCard(_ task: AgentTaskRecord) -> some View {
+        let isCurrent = agent.isRunning || agent.pendingAction != nil
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Text(isCurrent ? "当前任务" : "最近任务")
+                    .font(.subheadline.bold()).foregroundStyle(Color.primary)
+                Text(task.status.label)
+                    .font(.caption.bold())
+                    .foregroundStyle(AgentStepPresentation.color(task.status))
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(AgentStepPresentation.color(task.status)
+                                    .opacity(0.14), in: Capsule())
+                Spacer()
+                Button("任务详情") { showTasks = true }
+                    .font(.caption)
+            }
+            Text(task.prompt)
+                .font(.subheadline).foregroundStyle(Color.primary)
+                .lineLimit(2)
+            Text(task.usedModel
+                 ? "模型：\(task.modelName ?? "未知模型")\(task.usedLocalTemplate ? " · 含本地模板降级" : "")"
+                 : "本地模板 · 未调用 AI 模型")
+                .font(.caption).foregroundStyle(Color.secondary)
+            if task.stepRecords.isEmpty {
+                Text(agent.isRunning ? "正在准备…" : "暂无步骤记录")
+                    .font(.caption).foregroundStyle(Color.secondary)
+            } else {
+                ForEach(task.stepRecords) { step in
+                    AgentStepRow(step: step)
+                }
+            }
+            if agent.isRunning {
+                HStack(spacing: 10) {
+                    Button {
+                        agent.isPaused ? agent.resumeRunning()
+                                       : agent.pauseRunning()
+                    } label: {
+                        Label(agent.isPaused ? "恢复" : "暂停",
+                              systemImage: agent.isPaused
+                                  ? "play.fill" : "pause.fill")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .glassCapsule()
+                    }
+                    .foregroundStyle(Color.primary)
+                    Button(role: .destructive) { agent.cancelRunning() } label: {
+                        Label("取消任务", systemImage: "stop.fill")
+                            .font(.subheadline.weight(.medium))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .glassCapsule()
+                    }
+                    Spacer()
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground),
+                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75))
     }
 
     private var confirmationBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+            Image(systemName: "hand.raised.fill").foregroundStyle(Color.orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("待确认动作").font(.subheadline.bold())
+                Text("等待你确认").font(.subheadline.bold())
+                    .foregroundStyle(Color.primary)
                 Text(agent.pendingAction?.summary ?? "")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                Text("确认后只执行这一个已保存的动作一次。")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(Color.secondary)
+                    .lineLimit(2)
+                Text("确认后只执行这一个已保存的动作一次；官方未开放的功能不会假装已发送。")
+                    .font(.caption2).foregroundStyle(Color.secondary)
+                    .lineLimit(2)
             }
             Spacer()
             Button("取消") { agent.cancelPending() }
                 .buttonStyle(.bordered)
             Button("确认") { agent.confirmPending() }
                 .buttonStyle(.borderedProminent)
+                .tint(Theme.accentDeep)
         }
         .padding(12)
         .glassRounded(radius: 16)
         .padding(.horizontal, 14).padding(.bottom, 8)
     }
+
+    // MARK: Composer (two rows, keyboard-safe)
 
     /// Two-row composer. Row 1 is the text field alone (full width);
     /// row 2 gives attachment / microphone / dismiss-keyboard / send
@@ -328,6 +680,7 @@ struct AgentView: View {
                 .focused($inputFocused)
                 .submitLabel(.send)
                 .onSubmit { sendCurrentInput() }
+                .foregroundStyle(Color.primary)
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .frame(minHeight: 44)
                 .glassRounded(radius: 22)
@@ -337,13 +690,15 @@ struct AgentView: View {
                     Image(systemName: "paperclip")
                         .font(.headline)
                         .frame(width: 44, height: 44).glassCircle()
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(Color.primary)
                 }
                 .accessibilityLabel("添加附件")
                 Button { toggleSpeech() } label: {
-                    Image(systemName: speech.isRecording ? "stop.circle.fill" : "mic.fill")
+                    Image(systemName: speech.isRecording
+                          ? "stop.circle.fill" : "mic.fill")
                         .font(.headline)
-                        .foregroundStyle(speech.isRecording ? Color.red : Color.primary)
+                        .foregroundStyle(speech.isRecording
+                                         ? Color.red : Color.primary)
                         .frame(width: 44, height: 44).glassCircle()
                 }
                 .accessibilityLabel("语音输入")
@@ -355,22 +710,25 @@ struct AgentView: View {
                     Image(systemName: "keyboard.chevron.compact.down")
                         .font(.headline)
                         .frame(width: 44, height: 44).glassCircle()
-                        .foregroundStyle(inputFocused ? Color.primary : Color.secondary)
+                        .foregroundStyle(inputFocused
+                                         ? Color.primary : Color.secondary)
                 }
                 .disabled(!inputFocused)
                 .accessibilityLabel("收起键盘")
                 if agent.isRunning {
                     Button {
-                        agent.isPaused ? agent.resumeRunning() : agent.pauseRunning()
+                        agent.isPaused ? agent.resumeRunning()
+                                       : agent.pauseRunning()
                     } label: {
-                        Image(systemName: agent.isPaused ? "play.fill" : "pause.fill")
-                            .foregroundStyle(.primary)
+                        Image(systemName: agent.isPaused
+                              ? "play.fill" : "pause.fill")
+                            .foregroundStyle(Color.primary)
                             .frame(width: 44, height: 44).glassCircle()
                     }
                     .accessibilityLabel(agent.isPaused ? "恢复任务" : "暂停任务")
                     Button { agent.cancelRunning() } label: {
                         Image(systemName: "stop.fill")
-                            .foregroundStyle(.white)
+                            .foregroundStyle(Color.white)
                             .frame(width: 44, height: 44)
                             .background(Color.red, in: Circle())
                     }
@@ -378,12 +736,16 @@ struct AgentView: View {
                 } else {
                     Button { sendCurrentInput() } label: {
                         Image(systemName: "arrow.up")
-                            .font(.headline.bold()).foregroundStyle(.white)
+                            .font(.headline.bold())
+                            .foregroundStyle(Color.white)
                             .frame(width: 44, height: 44)
-                            .background(input.trimmingCharacters(in: .whitespaces).isEmpty
-                                        ? Color.secondary : Theme.accent, in: Circle())
+                            .background(input.trimmingCharacters(
+                                            in: .whitespaces).isEmpty
+                                        ? Color(.systemGray3)
+                                        : Theme.accentDeep, in: Circle())
                     }
-                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(input.trimmingCharacters(
+                        in: .whitespaces).isEmpty)
                     .accessibilityLabel("发送")
                 }
             }
@@ -400,6 +762,7 @@ struct AgentView: View {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !agent.isRunning else { return }
         input = ""
+        hintText = ""
         agent.send(text)
     }
 
@@ -411,7 +774,7 @@ struct AgentView: View {
         speech.start { text in
             input = text
         } onError: { message in
-            speechNote = message
+            hintText = message
         }
     }
 
@@ -419,25 +782,140 @@ struct AgentView: View {
         if let movie = try? await item.loadTransferable(type: ImportedMovie.self) {
             if let video = await store.importLocalVideo(from: movie.url, title: "Agent 附件视频") {
                 input = "帮我总结这个视频：\(video.title)"
-                speechNote = "附件视频已导入并填入输入框，确认后点发送。"
+                hintText = "附件视频已导入并填入输入框，确认后点发送。"
             } else {
-                speechNote = "附件视频导入失败，未发送任何任务。"
+                hintText = "附件视频导入失败，未发送任何任务。"
             }
         } else {
             // Image path is honest about its limits: no visual analysis
             // happens, the request degrades to the local template, and
             // the user supplies the description themselves.
-            speechNote = "已收到图片附件。当前未做视觉分析（图片内容不会被模型读取），将按本地模板降级处理；请在输入框补充图片描述，确认后再点发送。"
+            hintText = "已收到图片附件。当前未做视觉分析（图片内容不会被模型读取），将按本地模板降级处理；请在输入框补充图片描述，确认后再点发送。"
             input = "帮我根据这张图生成一条视频文案："
         }
         photoItem = nil
     }
 }
 
+// MARK: - Step presentation (shared by task card + records)
+
+/// One honest mapping from the real step/task status to icon + colour:
+/// succeeded green check, degraded orange, noData grey, failed red,
+/// awaiting confirmation orange hand, running blue, paused orange,
+/// cancelled grey. Legacy records without stepRecords never get a
+/// green check they did not earn (see TaskRecordsView).
+enum AgentStepPresentation {
+    static func icon(_ status: AgentTaskRecord.Status) -> String {
+        switch status {
+        case .succeeded: return "checkmark.circle.fill"
+        case .degraded: return "exclamationmark.triangle.fill"
+        case .noData: return "minus.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        case .awaitingConfirmation, .waitingConfirmation:
+            return "hand.raised.fill"
+        case .running: return "circle.dotted"
+        case .paused: return "pause.circle.fill"
+        case .cancelled: return "slash.circle.fill"
+        }
+    }
+
+    static func color(_ status: AgentTaskRecord.Status) -> Color {
+        switch status {
+        case .succeeded: return .green
+        case .degraded, .awaitingConfirmation, .waitingConfirmation, .paused:
+            return .orange
+        case .failed: return .red
+        case .running: return Theme.accentDeep
+        case .noData, .cancelled: return .secondary
+        }
+    }
+}
+
+/// Compact real step row: status icon, title, status label, result
+/// summary, demo/local/model badges and any error — all from the
+/// recorded AgentStepRecord, nothing embellished.
+struct AgentStepRow: View {
+    let step: AgentStepRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: AgentStepPresentation.icon(step.status))
+                    .font(.caption)
+                    .foregroundStyle(AgentStepPresentation.color(step.status))
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(step.title.isEmpty ? step.toolID : step.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.primary)
+                        Text(step.status.label)
+                            .font(.caption2.bold())
+                            .foregroundStyle(
+                                AgentStepPresentation.color(step.status))
+                    }
+                    if !step.toolID.isEmpty && step.toolID != step.title {
+                        Text("工具：\(step.toolID)")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                }
+                Spacer()
+                Text(timeRange)
+                    .font(.caption2).foregroundStyle(Color.secondary)
+            }
+            if !step.resultSummary.isEmpty {
+                Text(step.resultSummary)
+                    .font(.caption).foregroundStyle(Color.secondary)
+                    .padding(.leading, 20)
+            }
+            if !badges.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(badges, id: \.self) { text in
+                        Text(text)
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background((text == "示例数据"
+                                         ? Color.orange : Color.secondary)
+                                            .opacity(0.15), in: Capsule())
+                            .foregroundStyle(text == "示例数据"
+                                             ? Color.orange : Color.secondary)
+                    }
+                }
+                .padding(.leading, 20)
+            }
+            if let error = step.errorMessage, !error.isEmpty {
+                Text(error).font(.caption).foregroundStyle(Color.red)
+                    .padding(.leading, 20)
+            }
+        }
+    }
+
+    private var badges: [String] {
+        var result: [String] = []
+        if step.usedDemoData { result.append("示例数据") }
+        if step.usedLocalTemplate { result.append("本地模板") }
+        if step.usedModel {
+            result.append(step.modelName ?? "AI 模型")
+        }
+        return result
+    }
+
+    private var timeRange: String {
+        let start = step.startedAt.formatted(date: .omitted, time: .shortened)
+        guard let finished = step.finishedAt else { return start }
+        let finish = finished.formatted(date: .omitted, time: .shortened)
+        return finish == start ? start : "\(start)–\(finish)"
+    }
+}
+
+// MARK: - Task records
+
 /// Task execution records: original request, the model actually used (or
 /// an explicit local-template note), and per-step records with honest
 /// status icons. Legacy records without stepRecords show their old step
 /// strings with grey dots — never a green check they did not earn.
+/// Colours are semantic, so the sheet follows the app appearance.
 struct TaskRecordsView: View {
     @EnvironmentObject var store: AppStore
     @Environment(\.dismiss) var dismiss
@@ -447,7 +925,7 @@ struct TaskRecordsView: View {
             List {
                 if store.agentTasks.isEmpty {
                     Text("暂无任务记录。和 小轻 对话后，每次执行的步骤会记录在这里。")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.secondary)
                 }
                 ForEach(store.agentTasks.reversed()) { task in
                     taskRow(task)
@@ -467,34 +945,39 @@ struct TaskRecordsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("原始请求").font(.caption2).foregroundStyle(.secondary)
+                    Text("原始请求").font(.caption2)
+                        .foregroundStyle(Color.secondary)
                     Text(task.prompt).font(.subheadline.bold())
+                        .foregroundStyle(Color.primary)
                 }
                 Spacer()
                 Text(task.status.label).font(.caption.bold())
-                    .foregroundStyle(statusColor(String(describing: task.status)))
+                    .foregroundStyle(AgentStepPresentation.color(task.status))
             }
             modelLine(task)
             if !task.stepRecords.isEmpty {
-                ForEach(Array(task.stepRecords.enumerated()), id: \.offset) { _, step in
-                    stepRow(step)
+                ForEach(task.stepRecords) { step in
+                    AgentStepRow(step: step)
                 }
             } else if !task.steps.isEmpty {
                 Text("旧版记录（无逐步状态）")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.caption2).foregroundStyle(Color.secondary)
                 ForEach(Array(task.steps.enumerated()), id: \.offset) { _, step in
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "circle.fill")
-                            .font(.system(size: 6)).foregroundStyle(.gray)
+                            .font(.system(size: 6))
+                            .foregroundStyle(Color.secondary)
                             .padding(.top, 4)
-                        Text(step).font(.caption).foregroundStyle(.secondary)
+                        Text(step).font(.caption)
+                            .foregroundStyle(Color.secondary)
                     }
                 }
             } else {
-                Text("暂无步骤记录").font(.caption).foregroundStyle(.secondary)
+                Text("暂无步骤记录").font(.caption)
+                    .foregroundStyle(Color.secondary)
             }
             Text(Format.date(task.createdAt)).font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.secondary)
         }
         .padding(.vertical, 2)
     }
@@ -502,157 +985,22 @@ struct TaskRecordsView: View {
     @ViewBuilder
     private func modelLine(_ task: AgentTaskRecord) -> some View {
         if task.usedModel {
-            let model = nonEmptyText(task.modelName)
             HStack(spacing: 6) {
-                Label(model.isEmpty ? "模型：未知模型" : "模型：\(model)",
+                Label("模型：\(task.modelName ?? "未知模型")",
                       systemImage: "cpu")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(Color.secondary)
                 if task.usedLocalTemplate {
-                    badge("含本地模板降级", color: .orange)
+                    Text("含本地模板降级")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .foregroundStyle(Color.orange)
                 }
             }
         } else {
             Label("本地模板 · 未调用 AI 模型", systemImage: "doc.text")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(Color.secondary)
         }
-    }
-
-    @ViewBuilder
-    private func stepRow(_ step: AgentStepRecord) -> some View {
-        let key = String(describing: step.status)
-        let title = nonEmptyText(step.title)
-        let toolID = nonEmptyText(step.toolID)
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: statusIcon(key))
-                    .font(.caption).foregroundStyle(statusColor(key))
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(title.isEmpty ? toolID : title)
-                            .font(.caption.weight(.medium))
-                        Text(statusLabel(key)).font(.caption2.bold())
-                            .foregroundStyle(statusColor(key))
-                    }
-                    if !toolID.isEmpty && toolID != title {
-                        Text("工具：\(toolID)")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                Text(timeRange(step)).font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            let summary = nonEmptyText(step.resultSummary)
-            if !summary.isEmpty {
-                Text(summary).font(.caption).foregroundStyle(.secondary)
-                    .padding(.leading, 20)
-            }
-            let badges = stepBadges(step)
-            if !badges.isEmpty {
-                HStack(spacing: 6) {
-                    ForEach(badges, id: \.self) { text in
-                        badge(text, color: text == "示例数据" ? .orange : .gray)
-                    }
-                }
-                .padding(.leading, 20)
-            }
-            let error = nonEmptyText(step.errorMessage)
-            if !error.isEmpty {
-                Text(error).font(.caption).foregroundStyle(.red)
-                    .padding(.leading, 20)
-            }
-        }
-    }
-
-    private func stepBadges(_ step: AgentStepRecord) -> [String] {
-        var badges: [String] = []
-        if step.usedDemoData { badges.append("示例数据") }
-        if step.usedLocalTemplate { badges.append("本地模板") }
-        if step.usedModel {
-            let model = nonEmptyText(step.modelName)
-            badges.append(model.isEmpty ? "AI 模型" : model)
-        }
-        return badges
-    }
-
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text).font(.caption2.weight(.medium))
-            .padding(.horizontal, 6).padding(.vertical, 2)
-            .background(color.opacity(0.15), in: Capsule())
-            .foregroundStyle(color)
-    }
-
-    private func timeRange(_ step: AgentStepRecord) -> String {
-        let start = timeText(step.startedAt)
-        let finish = timeText(step.finishedAt)
-        if finish.isEmpty || finish == start { return start }
-        return "\(start)–\(finish)"
-    }
-
-    // Status presentation keyed by the status case name, so task-level
-    // and step-level statuses share one honest mapping:
-    // succeeded green check, degraded orange, noData grey, failed red,
-    // awaiting confirmation orange, running blue.
-    private func statusIcon(_ key: String) -> String {
-        switch key {
-        case "succeeded": return "checkmark.circle.fill"
-        case "degraded": return "exclamationmark.triangle.fill"
-        case "noData": return "minus.circle.fill"
-        case "failed": return "xmark.circle.fill"
-        case "awaitingConfirmation", "waitingConfirmation", "waiting":
-            return "hand.raised.fill"
-        case "running": return "circle.dotted"
-        case "paused": return "pause.circle.fill"
-        case "cancelled": return "slash.circle.fill"
-        default: return "circle.fill"
-        }
-    }
-
-    private func statusColor(_ key: String) -> Color {
-        switch key {
-        case "succeeded": return .green
-        case "degraded", "awaitingConfirmation", "waitingConfirmation",
-             "waiting", "paused":
-            return .orange
-        case "failed": return .red
-        case "running": return .blue
-        default: return .gray
-        }
-    }
-
-    private func statusLabel(_ key: String) -> String {
-        switch key {
-        case "succeeded": return "已完成"
-        case "degraded": return "已降级"
-        case "noData": return "无数据"
-        case "failed": return "失败"
-        case "awaitingConfirmation", "waitingConfirmation", "waiting":
-            return "等待确认"
-        case "running": return "执行中"
-        case "paused": return "已暂停"
-        case "cancelled": return "已取消"
-        default: return key
-        }
-    }
-
-    // Overloads accept both String and String? (likewise Date / Date?)
-    // so the view compiles whichever optionality the core records use.
-    private func nonEmptyText(_ value: String) -> String {
-        value.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private func nonEmptyText(_ value: String?) -> String {
-        nonEmptyText(value ?? "")
-    }
-
-    private func timeText(_ date: Date) -> String {
-        date.formatted(date: .omitted, time: .shortened)
-    }
-
-    private func timeText(_ date: Date?) -> String {
-        guard let date else { return "" }
-        return timeText(date)
     }
 }
 

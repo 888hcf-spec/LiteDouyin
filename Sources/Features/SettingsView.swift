@@ -12,12 +12,19 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("外观") {
-                    Picker("主题", selection: $store.appearanceRaw) {
-                        Text("跟随系统").tag("system")
-                        Text("浅色").tag("light")
-                        Text("深色").tag("dark")
-                    }
+                Section {
+                    appearanceRow(value: "system", title: "跟随系统",
+                                  subtitle: "随 iPhone 外观自动切换", icon: "circle.lefthalf.filled")
+                    appearanceRow(value: "light", title: "浅色",
+                                  subtitle: "白 / 浅底，深色文字", icon: "sun.max.fill")
+                    appearanceRow(value: "dark", title: "深色",
+                                  subtitle: "精致深色底，浅色文字", icon: "moon.fill")
+                } header: {
+                    Text("外观")
+                } footer: {
+                    Text(LDAppearance.launchOverride != nil
+                         ? "当前由启动参数 -appearance 覆盖（仅截图/调试），本次运行不随此处选择变化；选择会保存，下次正常启动生效。"
+                         : "切换立即生效，无需重启；选择会保存。默认跟随系统。")
                 }
                 Section("Agent 模型") {
                     NavigationLink("模型管理（OpenAI / DeepSeek / Gemini / Claude / 自定义）") {
@@ -27,7 +34,7 @@ struct SettingsView: View {
                         Text("当前模型")
                         Spacer()
                         Text("\(store.selectedModel.provider.rawValue) · \(store.selectedModel.model)")
-                            .foregroundStyle(.secondary).lineLimit(1)
+                            .foregroundStyle(LDTheme.textSecondary).lineLimit(1)
                     }
                 }
                 Section("抖音授权（官方开放平台）") {
@@ -35,7 +42,7 @@ struct SettingsView: View {
                         Text("登录状态")
                         Spacer()
                         Text(douyin.loginState.label)
-                            .foregroundStyle(douyin.loginState == .loggedIn ? .green : .orange)
+                            .foregroundStyle(douyin.loginState == .loggedIn ? LDTheme.success : LDTheme.warning)
                     }
                     TextField("client_key", text: $douyin.clientKey)
                         .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -96,11 +103,11 @@ struct SettingsView: View {
                     }
                     .disabled(manualCode.trimmingCharacters(in: .whitespaces).isEmpty)
                     Text("接入指引：1）在 open.douyin.com 入驻并创建移动/网站应用；2）在应用里配置回调地址（与上方一致）；3）申请 user_info、video.list 等能力并等审核；4）把 client_key 填到这里。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                     Text("安全提示：client_secret 放在手机 App 里可被提取，Keychain 不是保险箱。生产环境请填「服务端交换地址」，由你自己的服务端持有 secret 换 Token（设计见仓库 docs/SECURITY.md）；直连模式仅适合个人开发者自用。手动粘贴 code 时请同时粘贴 state 校验；没有待验证授权时无法校验 state，请确认 code 来源可信。")
-                        .font(.caption).foregroundStyle(.orange)
+                        .font(.caption).foregroundStyle(LDTheme.warning)
                     if !douyin.lastError.isEmpty {
-                        Text(douyin.lastError).font(.caption).foregroundStyle(.orange)
+                        Text(douyin.lastError).font(.caption).foregroundStyle(LDTheme.warning)
                     }
                 }
                 Section("数据管理") {
@@ -118,12 +125,13 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text(AppVersion.display()).foregroundStyle(.secondary)
+                        Text(AppVersion.display()).foregroundStyle(LDTheme.textSecondary)
                     }
                     Text("轻抖是独立开发的第三方客户端，与抖音及字节跳动无隶属关系。无广告、无广告 SDK；AI 模型由用户自备 API Key。开源许可见仓库 README。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                 }
             }
+            .ldListPage()
             .navigationTitle("设置")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -131,6 +139,34 @@ struct SettingsView: View {
                 }
             }
         }
+        .ldPage()
+    }
+
+    private func appearanceRow(value: String, title: String,
+                               subtitle: String, icon: String) -> some View {
+        Button {
+            store.appearanceRaw = value
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .foregroundStyle(LDTheme.accentCyan)
+                    .frame(width: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundStyle(LDTheme.textPrimary)
+                    Text(subtitle).font(.caption)
+                        .foregroundStyle(LDTheme.textSecondary)
+                }
+                Spacer()
+                if store.appearanceRaw == value {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(LDTheme.accentCyan)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(store.appearanceRaw == value ? .isSelected : [])
     }
 }
 
@@ -143,7 +179,7 @@ struct ModelSettingsView: View {
         Form {
             Section {
                 Text("API Key 只保存在 iOS Keychain，不会写进源码或上传。五家供应商均支持 Tool Calling：OpenAI 兼容类流式输出并解析 tool_calls，Claude/Gemini 工具轮次非流式。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
             ForEach(store.modelConfigs) { config in
                 Section(config.provider.rawValue) {
@@ -158,7 +194,7 @@ struct ModelSettingsView: View {
                         }
                         Spacer()
                         if !(KeychainStore.get(config.provider.keychainKey) ?? "").isEmpty {
-                            Text("已填 Key").font(.caption).foregroundStyle(.green)
+                            Text("已填 Key").font(.caption).foregroundStyle(LDTheme.success)
                         }
                     }
                     TextField("Base URL", text: binding(config.id, \.baseURL))
@@ -194,11 +230,12 @@ struct ModelSettingsView: View {
                         }
                     }
                     if let result = testResults[config.id] {
-                        Text(result).font(.caption).foregroundStyle(.secondary)
+                        Text(result).font(.caption).foregroundStyle(LDTheme.textSecondary)
                     }
                 }
             }
         }
+        .ldListPage()
         .navigationTitle("模型管理")
         .navigationBarTitleDisplayMode(.inline)
     }

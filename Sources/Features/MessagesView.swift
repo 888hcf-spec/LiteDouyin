@@ -64,6 +64,7 @@ struct MessagesView: View {
                 newDraftSection
                 explanationSection
             }
+            .ldListPage()
             .navigationTitle("消息")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -80,6 +81,7 @@ struct MessagesView: View {
             .animation(.easeInOut(duration: 0.25), value: toastMessage)
             .onAppear { store.markAllNotificationsRead() }
         }
+        .ldPage()
     }
 
     // MARK: - 通知
@@ -88,26 +90,27 @@ struct MessagesView: View {
         Section("通知（本地真实产生）") {
             if groupedNotifications.isEmpty {
                 Text("暂无通知。Agent 任务完成、数据同步等事件会出现在这里。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
             ForEach(groupedNotifications) { group in
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: group.hasUnread ? "bell.badge.fill" : "bell")
-                        .foregroundStyle(group.hasUnread ? Theme.accent : Color.secondary)
+                        .foregroundStyle(group.hasUnread ? LDTheme.accentCyan : LDTheme.textSecondary)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(group.item.title).font(.subheadline.bold())
+                                .foregroundStyle(LDTheme.textPrimary)
                             if group.count > 1 {
                                 Text("×\(group.count)")
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 6).padding(.vertical, 1)
-                                    .background(Theme.accent.opacity(0.15), in: Capsule())
-                                    .foregroundStyle(Theme.accent)
+                                    .background(LDTheme.accentCyan.opacity(0.15), in: Capsule())
+                                    .foregroundStyle(LDTheme.accentCyan)
                             }
                         }
-                        Text(group.item.body).font(.caption).foregroundStyle(.secondary)
+                        Text(group.item.body).font(.caption).foregroundStyle(LDTheme.textSecondary)
                         Text(Format.date(group.item.createdAt)).font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(LDTheme.textTertiary)
                     }
                 }
             }
@@ -123,7 +126,7 @@ struct MessagesView: View {
         Section("私信草稿（\(messageDrafts.count)）") {
             if messageDrafts.isEmpty {
                 Text("还没有私信草稿。在下方「新建草稿」写好保存后，会列在这里，可查看、编辑、复制，再到抖音手动粘贴发送。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
             ForEach(messageDrafts) { draft in
                 NavigationLink {
@@ -144,7 +147,7 @@ struct MessagesView: View {
                     } label: {
                         Label("复制文案", systemImage: "doc.on.doc")
                     }
-                    .tint(Theme.accent)
+                    .tint(LDTheme.accentCyan)
                 }
                 .contextMenu {
                     Button {
@@ -172,14 +175,15 @@ struct MessagesView: View {
             HStack(spacing: 6) {
                 Text(draft.kind.label).font(.caption2.bold())
                     .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Theme.accent.opacity(0.15), in: Capsule())
-                    .foregroundStyle(Theme.accent)
+                    .background(LDTheme.accentCyan.opacity(0.15), in: Capsule())
+                    .foregroundStyle(LDTheme.accentCyan)
                 Text(draft.title).font(.subheadline.bold()).lineLimit(1)
+                    .foregroundStyle(LDTheme.textPrimary)
             }
-            Text(draft.body).font(.caption).foregroundStyle(.secondary)
+            Text(draft.body).font(.caption).foregroundStyle(LDTheme.textSecondary)
                 .lineLimit(2)
             Text(Format.date(draft.createdAt)).font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(LDTheme.textTertiary)
         }
         .padding(.vertical, 2)
     }
@@ -197,19 +201,19 @@ struct MessagesView: View {
                 .focused($focusedField, equals: .body)
             if !statusMessage.isEmpty {
                 Label(statusMessage, systemImage: "checkmark.circle.fill")
-                    .font(.caption).foregroundStyle(.green)
+                    .font(.caption).foregroundStyle(LDTheme.success)
             }
             Text("写好后点底部「保存私信草稿」。草稿只保存在本机，未发送；发送需复制文案后到抖音 App 手动粘贴。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(LDTheme.textSecondary)
         }
     }
 
     private var explanationSection: some View {
         Section("说明") {
             Text("抖音私信读写官方未开放，轻抖无法读取或发送你的抖音私信，也不会假装。草稿保存后点进草稿可复制文案并跳转抖音，再手动粘贴发送。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(LDTheme.textSecondary)
             Text("评论/点赞/粉丝等抖音侧互动通知没有官方接口，无法同步。轻抖内的通知只来自本地事件（Agent、同步、草稿）。")
-                .font(.caption).foregroundStyle(.secondary)
+                .font(.caption).foregroundStyle(LDTheme.textSecondary)
         }
     }
 
@@ -224,11 +228,14 @@ struct MessagesView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.ldPrimary)
         .disabled(!canSaveDraft)
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.bar)
+        .background(LDTheme.background)
+        .overlay(alignment: .top) {
+            Rectangle().fill(LDTheme.separator).frame(height: 0.5)
+        }
     }
 
     @ViewBuilder
@@ -236,9 +243,9 @@ struct MessagesView: View {
         if !toastMessage.isEmpty {
             Label(toastMessage, systemImage: "checkmark.circle.fill")
                 .font(.subheadline.bold())
-                .foregroundStyle(.white)
+                .foregroundStyle(LDTheme.toastText)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(Color.black.opacity(0.82), in: Capsule())
+                .background(LDTheme.toastBackground, in: Capsule())
                 .padding(.bottom, 76)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         }
@@ -331,10 +338,10 @@ struct DraftDetailView: View {
                     HStack(spacing: 6) {
                         Text(draft.kind.label).font(.caption2.bold())
                             .padding(.horizontal, 7).padding(.vertical, 2)
-                            .background(Theme.accent.opacity(0.15), in: Capsule())
-                            .foregroundStyle(Theme.accent)
+                            .background(LDTheme.accentCyan.opacity(0.15), in: Capsule())
+                            .foregroundStyle(LDTheme.accentCyan)
                         Text(Format.date(draft.createdAt)).font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(LDTheme.textSecondary)
                     }
                     TextField("标题", text: $title)
                         .focused($editorFocused)
@@ -342,15 +349,15 @@ struct DraftDetailView: View {
                         .lineLimit(4...10)
                         .focused($editorFocused)
                     if !draft.note.isEmpty {
-                        Text(draft.note).font(.caption).foregroundStyle(.orange)
+                        Text(draft.note).font(.caption).foregroundStyle(LDTheme.warning)
                     }
                     if !draft.tags.isEmpty {
                         Text(draft.tags.map { "#\($0)" }.joined(separator: " "))
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(LDTheme.textSecondary)
                     }
                     if !draft.location.isEmpty {
                         Label(draft.location, systemImage: "mappin.and.ellipse")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(LDTheme.textSecondary)
                     }
                 }
                 Section {
@@ -376,7 +383,7 @@ struct DraftDetailView: View {
                     .disabled(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if !feedback.isEmpty {
                         Label(feedback, systemImage: "checkmark.circle.fill")
-                            .font(.caption).foregroundStyle(.green)
+                            .font(.caption).foregroundStyle(LDTheme.success)
                     }
                 } footer: {
                     Text("抖音私信官方未开放，轻抖不会发送这条草稿。复制后到抖音 App 找到对方，粘贴发送。")
@@ -391,10 +398,11 @@ struct DraftDetailView: View {
             } else {
                 Section {
                     Text("这条草稿已不存在（可能已被删除）。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                 }
             }
         }
+        .ldListPage()
         .navigationTitle("草稿详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

@@ -39,12 +39,20 @@ struct RootView: View {
 
     var body: some View {
         ZStack {
+            // Page background follows 跟随系统 / 浅色 / 深色 via LDTheme;
+            // the feed's immersive video area stays dark on top of it.
+            LDTheme.background.ignoresSafeArea()
             page(0) { FeedView() }
             page(1) { SearchView() }
             page(2) { AgentView() }
             page(3) { ProfileView() }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
+        .tint(LDTheme.accentCyan)
+        // Stored preference (Settings「外观」), or the -appearance launch
+        // override for CI screenshots/debug. Switching is immediate.
+        .preferredColorScheme(
+            LDAppearance.effectiveColorScheme(storedRaw: store.appearanceRaw))
         .onChange(of: store.selectedTab) { _, _ in
             UIApplication.shared.sendAction(
                 #selector(UIResponder.resignFirstResponder),
@@ -79,16 +87,16 @@ struct RootView: View {
                             .overlay(alignment: .topTrailing) {
                                 if tab.id == 3 && store.unreadCount > 0 {
                                     Text("\(min(store.unreadCount, 99))")
-                                        .font(.caption2.bold()).foregroundStyle(.white)
+                                        .font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
                                         .padding(.horizontal, 5).padding(.vertical, 1)
-                                        .background(Color.red, in: Capsule())
+                                        .background(LDTheme.accentPink, in: Capsule())
                                         .offset(x: 14, y: -6)
                                 }
                             }
                         Text(tab.title).font(.caption2)
                     }
                     .foregroundStyle(store.selectedTab == tab.id
-                                     ? Theme.accent : Color.secondary)
+                                     ? LDTheme.textPrimary : LDTheme.textSecondary)
                     .frame(maxWidth: .infinity)
                     .frame(height: Self.tabBarHeight)
                     .contentShape(Rectangle())
@@ -99,8 +107,12 @@ struct RootView: View {
             }
         }
         .padding(.horizontal, 8)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider() }
+        // Solid token background (no blur) so the bar matches the page
+        // in both modes and stays crisp above the keyboard.
+        .background(LDTheme.background)
+        .overlay(alignment: .top) {
+            Rectangle().fill(LDTheme.separator).frame(height: 0.5)
+        }
     }
 
     /// Local data isolation: logged-in account data lives in its own
@@ -115,10 +127,19 @@ struct RootView: View {
 struct CoverView: View {
     @EnvironmentObject var store: AppStore
     var video: VideoItem
+    /// True inside the immersive feed, where the placeholder stays dark
+    /// with white text in both modes; elsewhere it follows the theme.
+    var immersive: Bool = false
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Theme.accentDeep.opacity(0.55), Color.black.opacity(0.85)],
-                           startPoint: .top, endPoint: .bottom)
+            if immersive {
+                LinearGradient(colors: [LDTheme.accentDeep.opacity(0.55),
+                                        Color.black.opacity(0.85)],
+                               startPoint: .top, endPoint: .bottom)
+            } else {
+                LinearGradient(colors: [LDTheme.surfaceElevated, LDTheme.background],
+                               startPoint: .top, endPoint: .bottom)
+            }
             if let local = store.coverFileURL(for: video),
                let image = UIImage(contentsOfFile: local.path) {
                 Image(uiImage: image).resizable().scaledToFill()
@@ -128,14 +149,20 @@ struct CoverView: View {
                         image.resizable().scaledToFill()
                     } else {
                         Image(systemName: "play.circle")
-                            .font(.largeTitle).foregroundStyle(.white.opacity(0.7))
+                            .font(.largeTitle)
+                            .foregroundStyle(immersive ? LDTheme.textOnVideoSecondary
+                                                       : LDTheme.textTertiary)
                     }
                 }
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: video.isPlayable ? "play.circle" : "photo")
-                        .font(.largeTitle).foregroundStyle(.white.opacity(0.7))
-                    Text(video.title).font(.caption).foregroundStyle(.white.opacity(0.85))
+                        .font(.largeTitle)
+                        .foregroundStyle(immersive ? LDTheme.textOnVideoSecondary
+                                                   : LDTheme.textTertiary)
+                    Text(video.title).font(.caption)
+                        .foregroundStyle(immersive ? LDTheme.textOnVideoSecondary
+                                                   : LDTheme.textSecondary)
                         .multilineTextAlignment(.center).padding(.horizontal, 12)
                 }
             }
@@ -148,6 +175,8 @@ struct AvatarView: View {
     var urlString: String = ""
     var name: String = ""
     var size: CGFloat = 44
+    /// True on the immersive feed rail (white ring over video).
+    var immersive: Bool = false
     var body: some View {
         Group {
             if !urlString.isEmpty, let url = URL(string: urlString) {
@@ -160,14 +189,17 @@ struct AvatarView: View {
         }
         .frame(width: size, height: size)
         .clipShape(Circle())
-        .overlay(Circle().strokeBorder(Color.white.opacity(0.6), lineWidth: 1))
+        .overlay(Circle().strokeBorder(immersive ? Color.white.opacity(0.6)
+                                                 : LDTheme.separator,
+                                       lineWidth: 1))
     }
     private var placeholder: some View {
         ZStack {
-            Circle().fill(Theme.accent.opacity(0.35))
+            Circle().fill(immersive ? Color.black.opacity(0.35)
+                                    : LDTheme.surfaceElevated)
             Text(String(name.prefix(1)).isEmpty ? "轻" : String(name.prefix(1)))
                 .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(.primary)
+                .foregroundStyle(immersive ? LDTheme.textOnVideo : LDTheme.textPrimary)
         }
     }
 }

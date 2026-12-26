@@ -760,84 +760,40 @@ extension LiteDouyinTests {
         XCTAssertEqual(store.drafts.count, 1)
     }
 
-    func testMascotPlacementClampAndSnap() {
-        let container = CGSize(width: 390, height: 700)
-        let insets = EdgeInsets(top: 47, leading: 0, bottom: 34, trailing: 0)
-        let b = MascotPlacement.bounds(size: 56, container: container, safeInsets: insets)
-        XCTAssertGreaterThanOrEqual(b.minY, 47 + 52)
-        let clamped = MascotPlacement.clamp(point: CGPoint(x: 195, y: 0), size: 56,
-                                            container: container, safeInsets: insets)
-        XCTAssertEqual(clamped.y, b.minY, accuracy: 0.5)
-        let snappedLeft = MascotPlacement.snap(point: CGPoint(x: 60, y: 400), size: 56,
-                                               container: container, safeInsets: insets)
-        XCTAssertEqual(snappedLeft.x, b.minX, accuracy: 0.5)
-        let snappedRight = MascotPlacement.snap(point: CGPoint(x: 330, y: 400), size: 56,
-                                                container: container, safeInsets: insets)
-        XCTAssertEqual(snappedRight.x, b.maxX, accuracy: 0.5)
+    // MARK: - v1.2.0 status capsule + appearance
+
+    func testStatusCapsuleTruthfulMapping() {
+        typealias C = AgentStatusCapsule
+        XCTAssertEqual(C.text(for: .init()), "尚未配置模型")
+        XCTAssertEqual(C.text(for: .init(isModelConfigured: true)), "待机中")
+        XCTAssertEqual(C.text(for: .init(phase: .thinking, isModelConfigured: true,
+                                         isRunning: true)), "正在思考")
+        // Local run never claims model thinking.
+        XCTAssertEqual(C.text(for: .init(phase: .thinking, isRunning: true)),
+                       "本地模式 · 正在处理")
+        XCTAssertEqual(C.text(for: .init(phase: .executing, isRunning: true,
+                                         currentStepTitle: "读取作品")),
+                       "正在执行任务 · 读取作品")
+        XCTAssertEqual(C.text(for: .init(hasPendingAction: true)), "等待你确认")
+        XCTAssertEqual(C.text(for: .init(phase: .succeeded)), "任务已完成")
+        XCTAssertEqual(C.text(for: .init(phase: .degraded,
+                                         usedLocalTemplate: true)),
+                       "本地模式·降级完成")
+        XCTAssertEqual(C.text(for: .init(phase: .noData)), "暂无可处理的数据")
+        XCTAssertEqual(C.text(for: .init(phase: .failed)), "执行失败")
     }
 
-    // MARK: - v1.1.3 real-device UI fixes
-
-    @MainActor func testMascotManagerStaysBelowAgentHeader() {
-        // iPhone 13 logical size; overlay safe insets are ~0 because the
-        // navigation bar already consumed them.
-        let container = CGSize(width: 390, height: 720)
-        let insets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
-        let manager = MascotPositionManager()
-        let bottom = MascotPlacement.bottomReservedHeight
-        // Dragging hard to the top-left can never enter the header band.
-        _ = manager.dragChanged(translation: CGSize(width: -500, height: -900),
-                                container: container, safeInsets: insets,
-                                bottomReserved: bottom)
-        let dragged = manager.currentPoint(container: container, safeInsets: insets,
-                                           bottomReserved: bottom)
-        let minCenterY = MascotPlacement.agentTopReservedHeight
-            + MascotPlacement.edgeMargin + manager.size / 2
-        XCTAssertGreaterThanOrEqual(dragged.y, minCenterY - 0.5)
-        XCTAssertGreaterThanOrEqual(dragged.x,
-                                    MascotPlacement.edgeMargin + manager.size / 2 - 0.5)
-        // Release snaps to a safe edge, still below the header.
-        let wasTap = manager.dragEnded(translation: CGSize(width: -500, height: -900),
-                                       container: container, safeInsets: insets,
-                                       bottomReserved: bottom)
-        XCTAssertFalse(wasTap)
-        let snapped = manager.currentPoint(container: container, safeInsets: insets,
-                                           bottomReserved: bottom)
-        XCTAssertEqual(snapped.x,
-                       MascotPlacement.edgeMargin + manager.size / 2, accuracy: 0.5)
-        XCTAssertGreaterThanOrEqual(snapped.y, minCenterY - 0.5)
-        // Bottom bound keeps it clear of composer + tab bar zone.
-        _ = manager.dragChanged(translation: CGSize(width: 0, height: 2000),
-                                container: container, safeInsets: insets,
-                                bottomReserved: bottom)
-        let low = manager.currentPoint(container: container, safeInsets: insets,
-                                       bottomReserved: bottom)
-        XCTAssertLessThanOrEqual(low.y + manager.size / 2,
-                                 container.height - bottom + 0.5)
-        _ = manager.dragEnded(translation: CGSize(width: 0, height: 2000),
-                              container: container, safeInsets: insets,
-                              bottomReserved: bottom)
-    }
-
-    @MainActor func testMascotManagerTapAndReset() {
-        let container = CGSize(width: 390, height: 720)
-        let insets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
-        let manager = MascotPositionManager()
-        let start = manager.currentPoint(container: container, safeInsets: insets,
-                                         bottomReserved: MascotPlacement.bottomReservedHeight)
-        _ = manager.dragChanged(translation: CGSize(width: 2, height: 2),
-                                container: container, safeInsets: insets,
-                                bottomReserved: MascotPlacement.bottomReservedHeight)
-        let wasTap = manager.dragEnded(translation: CGSize(width: 2, height: 2),
-                                       container: container, safeInsets: insets,
-                                       bottomReserved: MascotPlacement.bottomReservedHeight)
-        XCTAssertTrue(wasTap)
-        XCTAssertEqual(manager.currentPoint(container: container, safeInsets: insets,
-                                            bottomReserved: MascotPlacement.bottomReservedHeight),
-                       start)
-        manager.resetToDefault()
-        XCTAssertNil(manager.point)
-        XCTAssertFalse(manager.isDragging)
+    func testAppearanceParseAndScheme() {
+        XCTAssertEqual(LDAppearance.parse(arguments: ["-appearance", "light"]), .light)
+        XCTAssertEqual(LDAppearance.parse(arguments: ["-appearance", "dark"]), .dark)
+        XCTAssertEqual(LDAppearance.parse(arguments: ["-appearance", "system"]), .system)
+        XCTAssertNil(LDAppearance.parse(arguments: ["-appearance"]))
+        XCTAssertNil(LDAppearance.parse(arguments: ["-appearance", "bogus"]))
+        XCTAssertNil(LDAppearance.parse(arguments: []))
+        XCTAssertNil(LDAppearance.system.colorScheme)
+        XCTAssertEqual(LDAppearance.light.colorScheme, .light)
+        XCTAssertEqual(LDAppearance.dark.colorScheme, .dark)
+        XCTAssertEqual(LDAppearance(rawValue: "system"), .system)
     }
 
     func testAppVersionReadsBundleInfo() {

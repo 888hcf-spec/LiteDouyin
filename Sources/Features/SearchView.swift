@@ -31,18 +31,18 @@ struct SearchView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        Image(systemName: "magnifyingglass").foregroundStyle(LDTheme.textTertiary)
                         TextField("搜索本地库与授权作品", text: $query)
                             .submitLabel(.search)
                             .onSubmit { store.addSearchHistory(query) }
                         if !query.isEmpty {
                             Button { query = "" } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(LDTheme.textTertiary)
                             }
                         }
                     }
                     .padding(.horizontal, 12).padding(.vertical, 10)
-                    .glassCapsule()
+                    .ldInput(capsule: true)
                 }
                 .padding(.horizontal, 14).padding(.top, 8)
 
@@ -61,6 +61,7 @@ struct SearchView: View {
                 }
             }
             .navigationTitle("搜索")
+            .ldPage()
             .sheet(item: $detailVideo) { video in
                 VideoDetailView(video: video)
             }
@@ -73,7 +74,7 @@ struct SearchView: View {
                 Section {
                     ForEach(store.searchHistory, id: \.self) { term in
                         Button(term) { query = term }
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(LDTheme.textPrimary)
                     }
                     Button("清空搜索历史", role: .destructive) { store.clearSearchHistory() }
                 } header: { Text("搜索历史") }
@@ -81,7 +82,7 @@ struct SearchView: View {
             Section {
                 if store.hotTags.isEmpty {
                     Text("本地库暂无标签。导入视频并添加话题后，这里会按本地标签聚合。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                 }
                 ForEach(store.hotTags, id: \.tag) { entry in
                     Button {
@@ -89,9 +90,10 @@ struct SearchView: View {
                         store.addSearchHistory(entry.tag)
                     } label: {
                         HStack {
-                            Text("#\(entry.tag)").foregroundStyle(.primary)
+                            Text("#\(entry.tag)").foregroundStyle(LDTheme.textPrimary)
                             Spacer()
-                            Text("\(entry.count) 条").font(.caption).foregroundStyle(.secondary)
+                            Text("\(entry.count) 条").font(.caption)
+                                .foregroundStyle(LDTheme.textSecondary)
                         }
                     }
                 }
@@ -100,9 +102,12 @@ struct SearchView: View {
             }
             Section {
                 Text("抖音官方未开放搜索接口，搜索范围为本地库与已同步的授权作品。")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
             }
         }
+        .scrollContentBackground(.hidden)
+        .listRowBackground(LDTheme.surface)
+        .listRowSeparatorTint(LDTheme.separator)
     }
 
     private var resultsList: some View {
@@ -113,27 +118,34 @@ struct SearchView: View {
                         AvatarView(name: author, size: 44)
                         VStack(alignment: .leading) {
                             Text(author).font(.headline)
+                                .foregroundStyle(LDTheme.textPrimary)
                             Text("\(store.videos.filter { $0.author == author }.count) 条视频（本地/授权）")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(LDTheme.textSecondary)
                         }
                         Spacer()
                         Button(store.followedAuthors.contains(author) ? "已关注" : "关注") {
                             store.toggleFollow(author: author)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.ldSecondary(compact: true))
                     }
                 }
+                .scrollContentBackground(.hidden)
+                .listRowBackground(LDTheme.surface)
+                .listRowSeparatorTint(LDTheme.separator)
             } else if scope == 2 {
                 List(tagResults, id: \.self) { tag in
                     Button("#\(tag)") { query = tag; scope = 0 }
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(LDTheme.textPrimary)
                 }
+                .scrollContentBackground(.hidden)
+                .listRowBackground(LDTheme.surface)
+                .listRowSeparatorTint(LDTheme.separator)
             } else if results.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "magnifyingglass").font(.largeTitle)
-                        .foregroundStyle(.secondary)
-                    Text("本地库与授权作品中没有「\(query)」").foregroundStyle(.secondary)
+                        .foregroundStyle(LDTheme.textTertiary)
+                    Text("本地库与授权作品中没有「\(query)」")
+                        .foregroundStyle(LDTheme.textSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -166,10 +178,10 @@ struct VideoGridCell: View {
                 Label(Format.compactNumber(video.likeCount), systemImage: "heart.fill")
                     .font(.caption2)
             }
-            .foregroundStyle(.white)
+            .foregroundStyle(LDTheme.textOnVideo)
             .padding(6)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(LinearGradient(colors: [.clear, .black.opacity(0.6)],
+            .background(LinearGradient(colors: [.clear, LDTheme.scrim],
                                        startPoint: .top, endPoint: .bottom))
         }
         .clipped()
@@ -190,7 +202,7 @@ struct VideoDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     ZStack {
-                        Color.black
+                        LDTheme.videoBackground
                         if video.isPlayable {
                             PlayerLayerView(player: player.player)
                         } else {
@@ -204,22 +216,28 @@ struct VideoDetailView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text(video.title).font(.title3.bold())
+                            .foregroundStyle(LDTheme.textPrimary)
                         HStack(spacing: 8) {
                             AvatarView(urlString: video.avatarURL, name: video.author, size: 32)
                             Text("@\(video.author)").font(.subheadline)
+                                .foregroundStyle(LDTheme.textPrimary)
                             Text(video.source.label).font(.caption)
-                                .padding(.horizontal, 8).padding(.vertical, 3).glassCapsule()
+                                .foregroundStyle(LDTheme.textSecondary)
+                                .padding(.horizontal, 8).padding(.vertical, 3).ldChip()
                         }
-                        if !video.caption.isEmpty { Text(video.caption).font(.body) }
+                        if !video.caption.isEmpty {
+                            Text(video.caption).font(.body)
+                                .foregroundStyle(LDTheme.textPrimary)
+                        }
                         if !video.tags.isEmpty {
                             Text(video.tags.map { "#\($0)" }.joined(separator: " "))
-                                .foregroundStyle(Theme.accent).font(.subheadline)
+                                .foregroundStyle(LDTheme.accentCyan).font(.subheadline)
                         }
                         Text("播放 \(Format.compactNumber(video.playCount)) · 赞 \(Format.compactNumber(video.likeCount)) · 评论 \(Format.compactNumber(video.commentCount)) · 分享 \(Format.compactNumber(video.shareCount))")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(LDTheme.textSecondary)
                         if !video.isPlayable {
                             Text("官方接口未返回可播地址。")
-                                .font(.caption).foregroundStyle(.secondary)
+                                .font(.caption).foregroundStyle(LDTheme.textSecondary)
                             if !video.originalURL.isEmpty, let url = URL(string: video.originalURL) {
                                 Link("在抖音打开原视频", destination: url)
                             }
@@ -231,17 +249,23 @@ struct VideoDetailView: View {
                                 Label(store.likedIDs.contains(video.id) ? "已喜欢" : "喜欢",
                                       systemImage: store.likedIDs.contains(video.id) ? "heart.fill" : "heart")
                             }
+                            .foregroundStyle(store.likedIDs.contains(video.id)
+                                             ? LDTheme.accentPink : LDTheme.textPrimary)
                             Button {
                                 store.toggleFavorite(video)
                             } label: {
                                 Label(store.favoriteIDs.contains(video.id) ? "已收藏" : "收藏",
                                       systemImage: store.favoriteIDs.contains(video.id) ? "star.fill" : "star")
                             }
+                            .foregroundStyle(store.favoriteIDs.contains(video.id)
+                                             ? LDTheme.favorite : LDTheme.textPrimary)
                             Button { showComments = true } label: {
                                 Label("评论", systemImage: "bubble.left")
                             }
+                            .foregroundStyle(LDTheme.textPrimary)
                             if !video.originalURL.isEmpty, let url = URL(string: video.originalURL) {
                                 ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
+                                    .foregroundStyle(LDTheme.textPrimary)
                             }
                         }
                         .font(.subheadline)
@@ -253,6 +277,7 @@ struct VideoDetailView: View {
             }
             .navigationTitle("视频详情")
             .navigationBarTitleDisplayMode(.inline)
+            .ldPage()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
@@ -267,5 +292,6 @@ struct VideoDetailView: View {
             }
             .onDisappear { player.pause() }
         }
+        .ldPage()
     }
 }

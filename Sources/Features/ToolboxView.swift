@@ -22,7 +22,7 @@ struct ToolboxView: View {
                 Section("选择本地视频") {
                     if locals.isEmpty {
                         Text("本地还没有视频。先在发布页导入，或在首页添加。")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(LDTheme.textSecondary)
                     }
                     ForEach(locals) { video in
                         Button {
@@ -34,16 +34,18 @@ struct ToolboxView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 CoverView(video: video)
-                                    .frame(width: 44, height: 58).clipped()
+                                    .frame(width: 44, height: 58)
+                                    .clipShape(RoundedRectangle(cornerRadius: LDTheme.cornerRadiusSmall,
+                                                                style: .continuous))
                                 VStack(alignment: .leading) {
-                                    Text(video.title).foregroundStyle(.primary).lineLimit(1)
+                                    Text(video.title).foregroundStyle(LDTheme.textPrimary).lineLimit(1)
                                     Text("时长 \(Format.duration(video.durationSeconds))")
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                                 }
                                 Spacer()
                                 if selected?.id == video.id {
                                     Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(Theme.accent)
+                                        .foregroundStyle(LDTheme.accentCyan)
                                 }
                             }
                         }
@@ -73,7 +75,7 @@ struct ToolboxView: View {
                         }
                     }
                     if !status.isEmpty {
-                        Section { Text(status).font(.caption).foregroundStyle(.secondary) }
+                        Section { Text(status).font(.caption).foregroundStyle(LDTheme.textSecondary) }
                     }
                     if let exportedURL {
                         Section {
@@ -88,7 +90,9 @@ struct ToolboxView: View {
                                                 GridItem(.flexible())], spacing: 6) {
                                 ForEach(Array(keyframes.enumerated()), id: \.offset) { _, image in
                                     Image(uiImage: image).resizable().scaledToFill()
-                                        .frame(height: 110).clipped()
+                                        .frame(height: 110)
+                                        .clipShape(RoundedRectangle(cornerRadius: LDTheme.cornerRadiusSmall,
+                                                                    style: .continuous))
                                 }
                             }
                         }
@@ -96,10 +100,12 @@ struct ToolboxView: View {
                     if !metadataText.isEmpty {
                         Section("元数据") {
                             Text(metadataText).font(.caption.monospaced())
+                                .foregroundStyle(LDTheme.textSecondary)
                         }
                     }
                 }
             }
+            .ldListPage()
             .navigationTitle("视频工具箱")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -107,6 +113,7 @@ struct ToolboxView: View {
                 }
             }
         }
+        .ldPage()
     }
 
     private func toolButton(_ title: String, icon: String,
@@ -115,6 +122,7 @@ struct ToolboxView: View {
             Task { await action() }
         } label: {
             Label(isWorking ? "处理中…" : title, systemImage: icon)
+                .foregroundStyle(LDTheme.textPrimary)
         }
         .disabled(isWorking)
     }

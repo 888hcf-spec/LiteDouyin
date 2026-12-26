@@ -2,8 +2,11 @@ import SwiftUI
 
 /// Liquid Glass helpers. On iOS 26+ these use Apple's official
 /// `.glassEffect` / `GlassEffectContainer` APIs; on iOS 17–25 they fall
-/// back to system materials. Glass is reserved for navigation, status
-/// capsules and floating controls so text stays readable.
+/// back to system materials. Glass is reserved for controls, the
+/// navigation bar, capsules, buttons and floating layers — never as a
+/// full-screen background — so text stays readable. Both the native
+/// glass and the material fallback adapt to light/dark automatically;
+/// colors come from `LDTheme` (see Theme.swift).
 ///
 /// 回退路径（iOS 17–25）用左上高光渐变描边模拟玻璃边缘反光；
 /// iOS 26+ 的 glassEffect 自带高光，不再叠加。
@@ -72,10 +75,4 @@ struct GlassGroup<Content: View>: View {
             content
         }
     }
-}
-
-enum Theme {
-    static let accent = Color(red: 0.227, green: 0.761, blue: 0.914) // clear water blue
-    static let accentDeep = Color(red: 0.10, green: 0.45, blue: 0.85)
-    static let like = Color(red: 1.0, green: 0.23, blue: 0.36)
 }

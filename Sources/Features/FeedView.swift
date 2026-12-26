@@ -37,7 +37,7 @@ struct FeedView: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color.black.ignoresSafeArea()
+                LDTheme.videoBackground.ignoresSafeArea()
                 if feedVideos.isEmpty {
                     emptyState
                 } else {
@@ -108,9 +108,10 @@ struct FeedView: View {
                                 withAnimation(.easeInOut(duration: 0.2)) { channel = ch }
                             }
                                 .font(.subheadline.weight(channel == ch ? .bold : .regular))
-                                .foregroundStyle(channel == ch ? Color.primary : Color.secondary)
+                                .foregroundStyle(channel == ch ? LDTheme.textOnVideo
+                                                               : LDTheme.textOnVideoSecondary)
                                 .padding(.horizontal, 12).frame(minHeight: 36)
-                                .background(channel == ch ? Color.primary.opacity(0.10) : Color.clear,
+                                .background(channel == ch ? Color.white.opacity(0.18) : Color.clear,
                                             in: Capsule())
                         }
                     }
@@ -118,30 +119,31 @@ struct FeedView: View {
                     .glassCapsule()
                 }
                 Button { showChannelNote = true } label: {
-                    Image(systemName: "info.circle").foregroundStyle(.white.opacity(0.85))
+                    Image(systemName: "info.circle").foregroundStyle(LDTheme.textOnVideoSecondary)
                         .frame(width: 36, height: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("关于推荐流")
                 Spacer()
                 Button { showMessages = true } label: {
                     Image(systemName: "bell.fill")
-                        .foregroundStyle(.white)
+                        .foregroundStyle(LDTheme.textOnVideo)
                         .frame(width: 44, height: 44).glassCircle()
                         .overlay(alignment: .topTrailing) {
                             if store.unreadCount > 0 {
-                                Circle().fill(Theme.like).frame(width: 9, height: 9)
+                                Circle().fill(LDTheme.accentPinkOnVideo).frame(width: 9, height: 9)
                             }
                         }
                 }
                 Button { showAddLink = true } label: {
                     Image(systemName: "link")
-                        .foregroundStyle(.white)
+                        .foregroundStyle(LDTheme.textOnVideo)
                         .frame(width: 44, height: 44).glassCircle()
                 }
                 Button { showPublish = true } label: {
                     Image(systemName: "plus")
-                        .font(.headline).foregroundStyle(.white)
-                        .frame(width: 48, height: 44).glassCapsule(tint: Theme.accent)
+                        .font(.headline).foregroundStyle(LDTheme.textOnVideo)
+                        .frame(width: 48, height: 44)
+                        .glassCapsule(tint: LDTheme.accentPinkOnVideo)
                 }
                 .accessibilityLabel("发布")
             }
@@ -155,14 +157,14 @@ struct FeedView: View {
         VStack(spacing: 14) {
             MascotView(state: .idle, size: 88)
             Text(channel == .following ? "还没有关注作者的视频" : "这里还没有视频")
-                .font(.headline).foregroundStyle(.white)
+                .font(.headline).foregroundStyle(LDTheme.textOnVideo)
             Text(channel == .following
                  ? "在视频右侧点头像下方的「+」关注作者（本地关注），或登录抖音同步作品。"
                  : "导入本地视频、添加直链，或登录抖音同步授权作品。")
-                .font(.subheadline).foregroundStyle(.white.opacity(0.75))
+                .font(.subheadline).foregroundStyle(LDTheme.textOnVideoSecondary)
                 .multilineTextAlignment(.center).padding(.horizontal, 32)
             Button("导入 / 发布视频") { showPublish = true }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.ldPrimary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -203,35 +205,35 @@ struct VideoPageView: View {
 
     var body: some View {
         ZStack {
-            Color.black
+            LDTheme.videoBackground
             if isCurrent && video.isPlayable {
                 // 缓冲时先垫封面占位，播起来后播放层淡入盖住封面。
                 if player.isBuffering {
-                    CoverView(video: video)
+                    CoverView(video: video, immersive: true)
                 }
                 PlayerLayerView(player: player.player)
                     .opacity(player.isBuffering ? 0 : 1)
                     .animation(.easeInOut(duration: 0.25), value: player.isBuffering)
             } else {
-                CoverView(video: video)
+                CoverView(video: video, immersive: true)
             }
-            LinearGradient(colors: [.clear, .black.opacity(0.55)],
+            LinearGradient(colors: [.clear, LDTheme.scrim],
                            startPoint: .center, endPoint: .bottom)
                 .allowsHitTesting(false)
 
             if isCurrent && player.isBuffering && video.isPlayable && player.loadError.isEmpty {
                 ProgressView()
-                    .tint(.white)
+                    .tint(LDTheme.textOnVideo)
                     .scaleEffect(1.2)
                     .padding(18).glassCircle()
             } else if isCurrent && !player.isPlaying && video.isPlayable {
                 Image(systemName: "play.fill")
-                    .font(.system(size: 54)).foregroundStyle(.white.opacity(0.9))
+                    .font(.system(size: 54)).foregroundStyle(LDTheme.textOnVideo)
                     .padding(22).glassCircle()
             }
             if heartScale > 0 {
                 Image(systemName: "heart.fill")
-                    .font(.system(size: 96)).foregroundStyle(Theme.like)
+                    .font(.system(size: 96)).foregroundStyle(LDTheme.accentPinkOnVideo)
                     .scaleEffect(heartScale)
                     .opacity(heartScale > 1 ? 0 : 1)
             }
@@ -241,7 +243,7 @@ struct VideoPageView: View {
                     Text("播放失败：\(player.loadError)").font(.caption)
                         .multilineTextAlignment(.center).padding(.horizontal, 24)
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(LDTheme.textOnVideo)
             }
             if !video.isPlayable {
                 VStack(spacing: 10) {
@@ -250,10 +252,10 @@ struct VideoPageView: View {
                         Link(destination: url) {
                             Label("在抖音打开原视频", systemImage: "arrow.up.forward.app")
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.ldPrimary)
                     }
                 }
-                .foregroundStyle(.white)
+                .foregroundStyle(LDTheme.textOnVideo)
                 .padding(16).glassRounded()
             }
 
@@ -298,24 +300,24 @@ struct VideoPageView: View {
     private var infoColumn: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("@\(video.author)").font(.headline).foregroundStyle(.white)
+                Text("@\(video.author)").font(.headline).foregroundStyle(LDTheme.textOnVideo)
                 // 示例隔离：sample 源（等价 isDemo）明确标「示例」，
                 // 不与抖音真实作品混同。
                 if video.source == .sample {
-                    Text("示例").font(.caption2.bold()).foregroundStyle(.white)
+                    Text("示例").font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
                         .padding(.horizontal, 7).padding(.vertical, 2)
-                        .background(Color.orange, in: Capsule())
+                        .background(LDTheme.sampleBadge, in: Capsule())
                 }
             }
-            Text(video.title).font(.subheadline).foregroundStyle(.white)
+            Text(video.title).font(.subheadline).foregroundStyle(LDTheme.textOnVideo)
                 .lineLimit(2)
             if !video.caption.isEmpty && video.caption != video.title {
-                Text(video.caption).font(.caption).foregroundStyle(.white.opacity(0.85))
+                Text(video.caption).font(.caption).foregroundStyle(LDTheme.textOnVideoSecondary)
                     .lineLimit(2)
             }
             if !video.tags.isEmpty {
                 Text(video.tags.map { "#\($0)" }.joined(separator: " "))
-                    .font(.caption).foregroundStyle(Theme.accent)
+                    .font(.caption).foregroundStyle(LDTheme.accentCyanOnVideo)
             }
             HStack(spacing: 6) {
                 Image(systemName: "music.note").font(.caption2)
@@ -324,14 +326,14 @@ struct VideoPageView: View {
                     .padding(.horizontal, 7).padding(.vertical, 2)
                     .glassCapsule()
             }
-            .foregroundStyle(.white.opacity(0.9))
+            .foregroundStyle(LDTheme.textOnVideo)
             // 计数口径：抖音作品的赞/评论数是抖音数据，本地点赞单独标注；
             // 非抖音作品只有本地互动，计数仅在本机；示例互动不计入
             // 个人页喜欢/收藏计数。
             Text(video.source == .sample
                  ? "示例 · 本地互动（不计入喜欢/收藏）"
                  : (video.source == .douyin ? "抖音数据 · ♥ 本地" : "本地互动"))
-                .font(.caption2).foregroundStyle(.white.opacity(0.85))
+                .font(.caption2).foregroundStyle(LDTheme.textOnVideoSecondary)
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .glassCapsule()
         }
@@ -341,43 +343,43 @@ struct VideoPageView: View {
     private var actionRail: some View {
         VStack(spacing: 10) {
             VStack(spacing: 4) {
-                AvatarView(urlString: video.avatarURL, name: video.author, size: 48)
+                AvatarView(urlString: video.avatarURL, name: video.author, size: 48, immersive: true)
                 Button {
                     store.toggleFollow(author: video.author)
                 } label: {
                     Image(systemName: store.followedAuthors.contains(video.author) ? "checkmark" : "plus")
-                        .font(.caption2.bold()).foregroundStyle(.white)
-                        .padding(4).background(Theme.like, in: Circle())
+                        .font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
+                        .padding(4).background(LDTheme.accentPinkOnVideo, in: Circle())
                 }
                 .offset(y: -10)
             }
             // 抖音作品只显示抖音原始计数，本地点赞/评论不混入（见 info 区标签）；
             // 非抖音作品显示本地互动计数。
             railButton(icon: store.likedIDs.contains(video.id) ? "heart.fill" : "heart",
-                       tint: store.likedIDs.contains(video.id) ? Theme.like : .white,
+                       tint: store.likedIDs.contains(video.id) ? LDTheme.accentPinkOnVideo : LDTheme.textOnVideo,
                        label: Format.compactNumber(video.source == .douyin
                            ? video.likeCount
                            : video.likeCount + (store.likedIDs.contains(video.id) ? 1 : 0))) {
                 store.toggleLike(video)
             }
-            railButton(icon: "bubble.left.fill", tint: .white,
+            railButton(icon: "bubble.left.fill", tint: LDTheme.textOnVideo,
                        label: Format.compactNumber(video.source == .douyin
                            ? video.commentCount
                            : video.commentCount + store.commentsFor(video.id).count)) {
                 onComment()
             }
             railButton(icon: store.favoriteIDs.contains(video.id) ? "star.fill" : "star",
-                       tint: store.favoriteIDs.contains(video.id) ? .yellow : .white,
+                       tint: store.favoriteIDs.contains(video.id) ? LDTheme.favoriteOnVideo : LDTheme.textOnVideo,
                        label: "收藏") {
                 store.toggleFavorite(video)
             }
             if let shareURL = shareURL {
                 ShareLink(item: shareURL) {
-                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: .white, label: "分享")
+                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: LDTheme.textOnVideo, label: "分享")
                 }
             } else {
                 ShareLink(item: "\(video.title) —— 来自轻抖") {
-                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: .white, label: "分享")
+                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: LDTheme.textOnVideo, label: "分享")
                 }
             }
         }
@@ -397,7 +399,7 @@ struct VideoPageView: View {
         VStack(spacing: 3) {
             Image(systemName: icon).font(.system(size: 28)).foregroundStyle(tint)
                 .shadow(color: .black.opacity(0.4), radius: 4)
-            Text(label).font(.caption2).foregroundStyle(.white)
+            Text(label).font(.caption2).foregroundStyle(LDTheme.textOnVideo)
                 .lineLimit(1).minimumScaleFactor(0.8)
         }
         .frame(width: 52, height: 52)
@@ -411,14 +413,14 @@ struct VideoPageView: View {
                     get: { min(player.currentTime, player.duration) },
                     set: { player.seek(to: $0) }),
                        in: 0...max(player.duration, 0.1))
-                    .tint(Theme.accent)
+                    .tint(LDTheme.accentCyanOnVideo)
                     .controlSize(.mini)
                 HStack {
                     Text(Format.duration(player.currentTime))
                     Spacer()
                     Text(Format.duration(player.duration))
                 }
-                .font(.caption2).foregroundStyle(.white.opacity(0.8))
+                .font(.caption2).foregroundStyle(LDTheme.textOnVideoSecondary)
             }
         }
     }
@@ -437,37 +439,44 @@ struct CommentsView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 Text("本地评论 · 抖音评论发布官方未开放，评论只保存在本机")
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.caption).foregroundStyle(LDTheme.textSecondary)
                     .padding(.vertical, 8)
                 List(store.commentsFor(video.id)) { comment in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(comment.author).font(.subheadline.bold())
+                                .foregroundStyle(LDTheme.textPrimary)
                             Spacer()
                             Button {
                                 store.toggleCommentLike(comment)
                             } label: {
                                 Label("\(comment.likeCount)", systemImage: "heart")
                                     .font(.caption)
+                                    .foregroundStyle(LDTheme.textSecondary)
                             }
                         }
                         if !comment.replyToID.isEmpty {
-                            Text("回复一条评论").font(.caption2).foregroundStyle(.secondary)
+                            Text("回复一条评论").font(.caption2).foregroundStyle(LDTheme.textSecondary)
                         }
                         Text(comment.text).font(.body)
+                            .foregroundStyle(LDTheme.textPrimary)
                         HStack {
                             Text(Format.date(comment.createdAt)).font(.caption2)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(LDTheme.textTertiary)
                             Button("回复") { replyTo = comment }
                                 .font(.caption)
                         }
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .listRowBackground(LDTheme.background)
+                .listRowSeparatorTint(LDTheme.separator)
                 if let replyTo {
                     HStack {
                         Text("回复 \(replyTo.author)：\(replyTo.text.prefix(20))")
                             .font(.caption).lineLimit(1)
+                            .foregroundStyle(LDTheme.textSecondary)
                         Spacer()
                         Button("取消") { self.replyTo = nil }.font(.caption)
                     }
@@ -477,7 +486,7 @@ struct CommentsView: View {
                     TextField("说点什么…", text: $text, axis: .vertical)
                         .lineLimit(1...3)
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                        .glassCapsule()
+                        .ldInput(capsule: true)
                     Button("发送") {
                         let author = douyin.profile?.nickname ?? "我"
                         store.addComment(videoID: video.id, text: text, author: author,
@@ -491,7 +500,9 @@ struct CommentsView: View {
             }
             .navigationTitle("评论 \(store.commentsFor(video.id).count)")
             .navigationBarTitleDisplayMode(.inline)
+            .ldPage()
         }
+        .ldPage()
     }
 }
 
@@ -514,9 +525,10 @@ struct AddLinkView: View {
                 }
                 Section {
                     Text("仅添加你有权观看/下载的直链。轻抖不会解析抖音分享链接或绕过平台限制。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                 }
             }
+            .ldListPage()
             .navigationTitle("添加直链视频")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -536,5 +548,6 @@ struct AddLinkView: View {
                 }
             }
         }
+        .ldPage()
     }
 }

@@ -34,15 +34,19 @@ struct PublishView: View {
                     }
                     if pickedURL != nil {
                         ZStack {
-                            Color.black
+                            LDTheme.videoBackground
                             PlayerLayerView(player: player.player)
                         }
                         .aspectRatio(9.0 / 16.0, contentMode: .fit)
                         .frame(maxHeight: 360)
-                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: LDTheme.cornerRadiusCard,
+                                                    style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: LDTheme.cornerRadiusCard,
+                                                  style: .continuous)
+                            .strokeBorder(LDTheme.separator, lineWidth: 0.75))
                         .onTapGesture { player.toggle() }
                         Text("时长 \(Format.duration(duration)) · 点画面播放/暂停")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption).foregroundStyle(LDTheme.textSecondary)
                     }
                 }
                 if pickedURL != nil {
@@ -64,6 +68,8 @@ struct PublishView: View {
                         if let coverImage {
                             Image(uiImage: coverImage)
                                 .resizable().scaledToFit().frame(maxHeight: 160)
+                                .clipShape(RoundedRectangle(cornerRadius: LDTheme.cornerRadiusSmall,
+                                                            style: .continuous))
                         }
                     }
                 }
@@ -79,7 +85,9 @@ struct PublishView: View {
                     } label: {
                         Label(isExporting ? "处理中…" : "保存到草稿箱并加入本地库",
                               systemImage: "tray.and.arrow.down.fill")
+                            .frame(maxWidth: .infinity)
                     }
+                    .buttonStyle(.ldPrimary)
                     .disabled(pickedURL == nil || isExporting)
                     if let pickedURL {
                         ShareLink(item: pickedURL) {
@@ -87,14 +95,15 @@ struct PublishView: View {
                         }
                     }
                     if !status.isEmpty {
-                        Text(status).font(.caption).foregroundStyle(.secondary)
+                        Text(status).font(.caption).foregroundStyle(LDTheme.textSecondary)
                     }
                 }
                 Section("发布到抖音") {
                     Text("官方发布需开放平台 video.create.bind 等能力并通过审核。未开通前，轻抖不会假装发布：请保存草稿后导出，在抖音 App 内手动发布。能力开通后可在此接入。")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(LDTheme.textSecondary)
                 }
             }
+            .ldListPage()
             .navigationTitle("发布")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -107,6 +116,7 @@ struct PublishView: View {
             }
             .onDisappear { player.pause() }
         }
+        .ldPage()
     }
 
     private func loadPicked(_ item: PhotosPickerItem) async {
