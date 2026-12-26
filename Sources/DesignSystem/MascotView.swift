@@ -202,7 +202,7 @@ struct MascotView: View {
             ZStack {
                 nubArm(side: -1, pose: p)
                 nubArm(side: 1, pose: p)
-                body
+                bodyShape
                 face(pose: p)
             }
             .offset(y: p.bobY)
@@ -220,7 +220,7 @@ struct MascotView: View {
     }
 
     /// One smooth round body: a soft squashed sphere silhouette.
-    private var body: some View {
+    private var bodyShape: some View {
         let s = size
         return ZStack {
             DotBodyShape()
