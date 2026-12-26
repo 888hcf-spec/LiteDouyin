@@ -240,6 +240,14 @@ jobs:
               if bundle_version != version:
                   fail(f"Info.plist 版本 {bundle_version or '（空）'} 与 project.yml MARKETING_VERSION {version} 不一致。")
 
+              import re
+              project_yml = open("project.yml", encoding="utf-8").read()
+              match = re.search(r"CURRENT_PROJECT_VERSION:\s*(\S+)", project_yml)
+              expected_build = match.group(1).strip('"') if match else ""
+              bundle_build = str(info.get("CFBundleVersion", ""))
+              if not expected_build or bundle_build != expected_build:
+                  fail(f"Info.plist CFBundleVersion {bundle_build or '（空）'} 与 project.yml CURRENT_PROJECT_VERSION {expected_build or '（未读到）'} 不一致。")
+
               if ref.startswith("refs/tags/"):
                   tag = ref.removeprefix("refs/tags/")
                   if tag != f"v{version}":
@@ -270,13 +278,14 @@ jobs:
               sys.exit(1)
           print(
               f"IPA 结构校验通过：{ipa_path}，Bundle ID=com.litedouyin.app，"
-              f"版本={version}，权限键齐全，图标文件存在。"
+              f"版本={version} ({bundle_build})，权限键齐全，图标文件存在。"
           )
           PY
 
-      # 截图只作视觉核对：失败不阻塞构建与发布（continue-on-error）。
-      # 未确认 App 支持指定初始 Tab 的启动参数，因此只截首页，避免把首页误标成 Agent 页。
-      - name: Simulator screenshot (home)
+      # 截图只作视觉核对：失败不阻塞构建与发布（continue-on-error），
+      # 但会在日志里逐张报告。-initialTab/-initialSheet 是 App 内置的
+      # CI 启动参数（见 AppStore/ProfileView），键盘保持收起态。
+      - name: Simulator screenshots (home/agent/profile/settings/drafts)
         id: shots
         continue-on-error: true
         env:
@@ -308,9 +317,22 @@ jobs:
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b || true
           xcrun simctl install "$SIM_UDID" "$APP_PATH"
-          xcrun simctl launch "$SIM_UDID" com.litedouyin.app
-          sleep 5
-          xcrun simctl io "$SIM_UDID" screenshot build/screenshots/home.png
+          shoot() {
+            name="$1"; shift
+            xcrun simctl terminate "$SIM_UDID" com.litedouyin.app >/dev/null 2>&1 || true
+            xcrun simctl launch "$SIM_UDID" com.litedouyin.app "$@" >/dev/null
+            sleep 4
+            if xcrun simctl io "$SIM_UDID" screenshot "build/screenshots/$name.png"; then
+              echo "screenshot ok: $name.png"
+            else
+              echo "::warning::截图失败：$name.png（不阻塞发布）"
+            fi
+          }
+          shoot home -initialTab 0
+          shoot agent -initialTab 2
+          shoot profile -initialTab 3
+          shoot settings -initialTab 3 -initialSheet settings
+          shoot drafts -initialTab 3 -initialSheet drafts
           ls -lh build/screenshots/
 
       - name: Upload IPA artifact
@@ -390,7 +412,9 @@ jobs:
             echo "轻抖 LiteDouyin ${TAG}（未签名 IPA，需用全能签等工具个人签名后安装；未经 Apple 官方签名）"
             echo ""
             echo "安装说明见附件 INSTALL.md；功能与官方接口能力边界见仓库 README、docs/CAPABILITY_MATRIX.md 与 docs/SECURITY.md。"
-            echo "附件 home.png（如有）为 CI 模拟器首页截图；preview.png 为程序化设计预览，不是真机截图。"
+            echo "附件 home/agent/profile/settings/drafts.png（如有）为 CI 模拟器截图（键盘收起态）；preview.png 为程序化设计预览，均不是真机截图。"
+            echo ""
+            echo "构建 commit：${GITHUB_SHA}"
             echo ""
             echo "SHA256（${SHA_NAME}）："
             echo '```'
