@@ -21,6 +21,10 @@ struct SearchView: View {
     var authorResults: [String] {
         Array(Set(results.map { $0.author })).sorted()
     }
+    func authorID(for author: String) -> String {
+        store.videos.first(where: { $0.author == author && !$0.authorID.isEmpty })?
+            .authorID ?? ""
+    }
     var tagResults: [String] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         return store.hotTags.map { $0.tag }.filter { q.isEmpty || $0.lowercased().contains(q) }
@@ -123,8 +127,11 @@ struct SearchView: View {
                                 .font(.caption).foregroundStyle(LDTheme.textSecondary)
                         }
                         Spacer()
-                        Button(store.followedAuthors.contains(author) ? "已关注" : "关注") {
-                            store.toggleFollow(author: author)
+                        Button(store.isFollowing(author: author,
+                                                 authorID: authorID(for: author))
+                               ? "已关注（本地）" : "关注（本地）") {
+                            store.toggleFollow(author: author,
+                                               authorID: authorID(for: author))
                         }
                         .buttonStyle(.ldSecondary(compact: true))
                     }
@@ -173,6 +180,17 @@ struct VideoGridCell: View {
         ZStack(alignment: .bottomLeading) {
             CoverView(video: video)
                 .aspectRatio(3.0 / 4.0, contentMode: .fill)
+            // Source badge on every grid cell; samples get their own
+            // unmistakable 示例 badge instead of posing as real works.
+            Text(video.source.badgeLabel)
+                .font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(video.isDemo ? LDTheme.sampleBadge
+                                         : Color.black.opacity(0.45),
+                            in: Capsule())
+                .padding(4)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(video.title).font(.caption2).lineLimit(2)
                 Label(Format.compactNumber(video.likeCount), systemImage: "heart.fill")
@@ -196,6 +214,16 @@ struct VideoDetailView: View {
     var video: VideoItem
     @StateObject private var player = PlayerController()
     @State private var showComments = false
+
+    private var shareURL: URL? {
+        if !video.originalURL.isEmpty { return URL(string: video.originalURL) }
+        if !video.playURL.isEmpty { return URL(string: video.playURL) }
+        return store.localFileURL(for: video)
+    }
+    private var shareLabel: String {
+        InteractionSource.shareLabel(
+            for: video, hasLocalFile: store.localFileURL(for: video) != nil)
+    }
 
     var body: some View {
         NavigationStack {
@@ -235,6 +263,8 @@ struct VideoDetailView: View {
                         }
                         Text("播放 \(Format.compactNumber(video.playCount)) · 赞 \(Format.compactNumber(video.likeCount)) · 评论 \(Format.compactNumber(video.commentCount)) · 分享 \(Format.compactNumber(video.shareCount))")
                             .font(.caption).foregroundStyle(LDTheme.textSecondary)
+                        Text(InteractionSource.caption(for: video))
+                            .font(.caption2).foregroundStyle(LDTheme.textTertiary)
                         if !video.isPlayable {
                             Text("官方接口未返回可播地址。")
                                 .font(.caption).foregroundStyle(LDTheme.textSecondary)
@@ -263,9 +293,19 @@ struct VideoDetailView: View {
                                 Label("评论", systemImage: "bubble.left")
                             }
                             .foregroundStyle(LDTheme.textPrimary)
-                            if !video.originalURL.isEmpty, let url = URL(string: video.originalURL) {
-                                ShareLink(item: url) { Label("分享", systemImage: "square.and.arrow.up") }
-                                    .foregroundStyle(LDTheme.textPrimary)
+                            // Share fallback chain, labelled by what it
+                            // actually shares: original link → direct
+                            // link → local file → source-labelled text.
+                            if let shareURL {
+                                ShareLink(item: shareURL) {
+                                    Label(shareLabel, systemImage: "square.and.arrow.up")
+                                }
+                                .foregroundStyle(LDTheme.textPrimary)
+                            } else {
+                                ShareLink(item: InteractionSource.shareText(for: video)) {
+                                    Label(shareLabel, systemImage: "square.and.arrow.up")
+                                }
+                                .foregroundStyle(LDTheme.textPrimary)
                             }
                         }
                         .font(.subheadline)

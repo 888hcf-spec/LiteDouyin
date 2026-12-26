@@ -133,7 +133,7 @@ final class AgentEngine: ObservableObject {
     /// Execute the saved pending action exactly once. Replaying confirmation
     /// after consumption is a no-op. Returns true when an action ran.
     @discardableResult
-    func confirmPending() -> Bool {
+    func confirmPending() async -> Bool {
         guard let action = pendingAction, action.status == .pending else {
             return false
         }
@@ -160,7 +160,7 @@ final class AgentEngine: ObservableObject {
         let args = ToolCallingCodec.parseArgumentsJSON(action.argumentsJSON)
         let prompt = lastPrompt.isEmpty ? taskPrompt(taskID: taskID) : lastPrompt
         let startedAt = Date()
-        let outcome = tool.runOutcome(store, douyin, prompt, args)
+        let outcome = await tool.runOutcome(store, douyin, prompt, args)
         updateAwaitingStep(taskID: taskID, tool: tool, outcome: outcome,
                            startedAt: startedAt)
         store.save()
@@ -653,8 +653,8 @@ final class AgentEngine: ObservableObject {
                         currentStepTitle = tool.title
                         statusText = "正在执行：\(tool.title)"
                         let toolStartedAt = Date()
-                        let outcome = tool.runOutcome(store, douyin, prompt,
-                                                      call.arguments)
+                        let outcome = await tool.runOutcome(store, douyin, prompt,
+                                                            call.arguments)
                         store.save()
                         recordToolOutcome(tool: tool, outcome: outcome,
                                           startedAt: toolStartedAt,
@@ -740,7 +740,9 @@ final class AgentEngine: ObservableObject {
             currentStepTitle = tool.title
             statusText = "正在执行：\(tool.title)"
             let startedAt = Date()
-            let outcome = tool.runOutcome(store, douyin, prompt, [:])
+            let outcome = await tool.runOutcome(
+                store, douyin, prompt,
+                Self.localArguments(for: tool.id, prompt: prompt))
             store.save()
             recordToolOutcome(tool: tool, outcome: outcome, startedAt: startedAt,
                               taskID: taskID, generation: gen)
@@ -772,9 +774,35 @@ final class AgentEngine: ObservableObject {
             return ["title": AgentToolRegistry.extractTopic(prompt)]
         case "commentDraft", "messageDraft":
             return ["text": AgentToolRegistry.extractTopic(prompt)]
+        case "works":
+            // 「最近十条」/「最近 5 条」in local mode really limits the list.
+            if let limit = Self.promptWorksLimit(prompt) {
+                return ["limit": String(limit)]
+            }
+            return [:]
         default:
             return [:]
         }
+    }
+
+    /// Parse an explicit count from prompts like 最近十条 / 最近5条作品.
+    static func promptWorksLimit(_ prompt: String) -> Int? {
+        let chinese: [String: Int] = ["一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+                                      "五": 5, "六": 6, "七": 7, "八": 8,
+                                      "九": 9, "十": 10]
+        for (word, value) in chinese where prompt.contains("\(word)条") {
+            return value
+        }
+        var digits = ""
+        for ch in prompt {
+            if ch.isNumber { digits.append(ch) }
+            else if ch == "条", let value = Int(digits), value > 0 {
+                return value
+            } else if !digits.isEmpty && ch != " " {
+                digits = ""
+            }
+        }
+        return nil
     }
 }
 

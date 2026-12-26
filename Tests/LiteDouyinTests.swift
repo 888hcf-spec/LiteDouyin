@@ -177,11 +177,14 @@ extension LiteDouyinTests {
         }
         let manager = DouyinManager(secrets: secrets, transport: transport)
         XCTAssertEqual(manager.loginState, .expiredRefreshable)
+        // Legacy single slot migrated into the per-account namespace.
+        XCTAssertEqual(manager.openID, "open-1")
+        XCTAssertNil(secrets.get("douyin.accessToken"))
         let ok = await manager.refreshTokenIfNeeded()
         XCTAssertTrue(ok)
         XCTAssertEqual(manager.loginState, .loggedIn)
-        XCTAssertEqual(secrets.get("douyin.accessToken"), "new-access")
-        XCTAssertEqual(secrets.get("douyin.refreshToken"), "new-refresh")
+        XCTAssertEqual(secrets.get("douyin.account.open-1.accessToken"), "new-access")
+        XCTAssertEqual(secrets.get("douyin.account.open-1.refreshToken"), "new-refresh")
     }
     @MainActor
     func testTokenRefreshFailureClearsLogin() async {
@@ -262,8 +265,15 @@ extension LiteDouyinTests {
             return FakeTransport.json(["data": [:]])
         }
         let manager = DouyinManager(secrets: secrets, transport: transport)
-        let videos = await manager.syncAll()
-        XCTAssertEqual(videos.count, 2)
+        let result = await manager.syncAll()
+        XCTAssertEqual(result.videos.count, 2)
+        XCTAssertTrue(result.profileSucceeded)
+        XCTAssertTrue(result.videosSucceeded)
+        XCTAssertTrue(result.coreSucceeded)
+        XCTAssertNotNil(result.syncedAt)
+        XCTAssertNotNil(manager.lastSync)
+        XCTAssertTrue(result.followingSucceeded)
+        XCTAssertNil(result.followingCount)
         XCTAssertNil(manager.followingCount)
         XCTAssertEqual(manager.fansCount, 42)
         XCTAssertTrue(transport.requests.contains {
@@ -337,10 +347,10 @@ extension LiteDouyinTests {
         engine.send("帮我发布一个视频")
         try? await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertNotNil(engine.pendingAction)
-        XCTAssertTrue(engine.confirmPending())
+        XCTAssertTrue(await engine.confirmPending())
         try? await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertEqual(store.drafts.count, 1)
-        XCTAssertFalse(engine.confirmPending())
+        XCTAssertFalse(await engine.confirmPending())
         XCTAssertEqual(store.drafts.count, 1)
         XCTAssertTrue(store.chatMessages.contains(where: { $0.text.contains("多轮完成") }))
     }
@@ -480,7 +490,7 @@ extension LiteDouyinTests {
     }
 
     @MainActor
-    func testDemoExcludedFromFavoriteStats() {
+    func testDemoExcludedFromFavoriteStats() async {
         let store = makeCleanStore()
         let samples = AppStore.sampleVideos()
         let real = VideoItem(id: "real-1", title: "我的视频", author: "我",
@@ -497,49 +507,51 @@ extension LiteDouyinTests {
 
         let douyin = makeOfflineDouyin()
         let favorites = AgentToolRegistry.tool(id: "favorites")!
-        let mixed = favorites.runOutcome(store, douyin, "整理我的收藏", [:])
+        let mixed = await favorites.runOutcome(store, douyin, "整理我的收藏", [:])
         XCTAssertEqual(mixed.status, .succeeded)
         XCTAssertTrue(mixed.text.contains("已排除示例 2 条"))
 
         // Only demo favorites/likes left: noData, and it says so.
         store.favoriteIDs = [samples[0].id]
         store.likedIDs = [samples[1].id]
-        let demoOnly = favorites.runOutcome(store, douyin, "整理我的收藏", [:])
+        let demoOnly = await favorites.runOutcome(store, douyin, "整理我的收藏", [:])
         XCTAssertEqual(demoOnly.status, .noData)
         XCTAssertTrue(demoOnly.text.contains("示例"))
         XCTAssertEqual(store.favoriteCountExcludingDemo, 0)
     }
 
     @MainActor
-    func testToolOutcomeClassification() {
+    func testToolOutcomeClassification() async {
         let store = makeCleanStore()
         store.videos = AppStore.sampleVideos()
         let douyin = makeOfflineDouyin()
         func outcome(_ id: String, prompt: String = "",
-                     args: [String: String] = [:]) -> ToolOutcome {
-            AgentToolRegistry.tool(id: id)!.runOutcome(store, douyin, prompt, args)
+                     args: [String: String] = [:]) async -> ToolOutcome {
+            await AgentToolRegistry.tool(id: id)!.runOutcome(store, douyin, prompt, args)
         }
-        XCTAssertEqual(outcome("profile").status, .noData)
-        XCTAssertEqual(outcome("works").status, .noData)
-        XCTAssertEqual(outcome("analyze").status, .noData)
-        XCTAssertEqual(outcome("local").status, .noData)
-        XCTAssertEqual(outcome("following").status, .noData)
+        XCTAssertEqual(await outcome("profile").status, .noData)
+        XCTAssertEqual(await outcome("works").status, .noData)
+        XCTAssertEqual(await outcome("analyze").status, .noData)
+        XCTAssertEqual(await outcome("local").status, .noData)
+        XCTAssertEqual(await outcome("following").status, .noData)
+        XCTAssertEqual(await outcome("syncDouyin").status, .noData)
+        XCTAssertEqual(await outcome("accountStatus").status, .noData)
 
         // Summary of a demo sample: degraded, flagged, labelled 示例.
-        let summary = outcome("summary", prompt: "帮我总结这个视频")
+        let summary = await outcome("summary", prompt: "帮我总结这个视频")
         XCTAssertEqual(summary.status, .degraded)
         XCTAssertTrue(summary.usedDemoData)
         XCTAssertTrue(summary.text.contains("示例"))
 
         // Caption is always a local template; image prompts note no vision.
-        let caption = outcome("caption", prompt: "给这张图片写文案",
-                              args: ["topic": "图片文案"])
+        let caption = await outcome("caption", prompt: "给这张图片写文案",
+                                    args: ["topic": "图片文案"])
         XCTAssertEqual(caption.status, .degraded)
         XCTAssertTrue(caption.usedLocalTemplate)
         XCTAssertTrue(caption.text.contains("没有视觉模型"))
 
         // Draft creation really succeeds, and still says nothing was sent.
-        let draft = outcome("commentDraft", args: ["text": "写得好"])
+        let draft = await outcome("commentDraft", args: ["text": "写得好"])
         XCTAssertEqual(draft.status, .succeeded)
         XCTAssertTrue(draft.text.contains("不会假装已发送"))
         XCTAssertEqual(store.drafts.count, 1)
@@ -742,7 +754,7 @@ extension LiteDouyinTests {
         try? await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertEqual(store.agentTasks.last?.status, .awaitingConfirmation)
         XCTAssertNil(store.agentTasks.last?.finishedAt)
-        XCTAssertTrue(engine.confirmPending())
+        XCTAssertTrue(await engine.confirmPending())
         try? await Task.sleep(nanoseconds: 700_000_000)
         let task = store.agentTasks.last
         XCTAssertEqual(task?.status, .succeeded)
@@ -756,7 +768,7 @@ extension LiteDouyinTests {
         XCTAssertFalse(task?.stepRecords.contains {
             $0.status.isAwaitingConfirmation
         } == true)
-        XCTAssertFalse(engine.confirmPending())
+        XCTAssertFalse(await engine.confirmPending())
         XCTAssertEqual(store.drafts.count, 1)
     }
 
@@ -917,5 +929,436 @@ extension LiteDouyinTests {
         _ = Text("卡片").glassRounded(radius: 12)
         _ = GlassGroup { Text("分组") }
         _ = GlassGroup(spacing: 8) { Text("分组") }
+    }
+}
+
+// MARK: - v1.4.0 audit-fix tests
+// Structured sync, login-apply, multi-account isolation/migration,
+// invalidation display clearing, masking, interaction labels, Agent
+// sync/limit/title. Fake transports only — no real-account verification.
+
+extension LiteDouyinTests {
+
+    @MainActor
+    func makeLoggedInManager(accountID: String,
+                             transport: FakeTransport) -> DouyinManager {
+        let secrets = InMemorySecretStore()
+        secrets.set("token-\(accountID)", for: "douyin.account.\(accountID).accessToken")
+        secrets.set("refresh-\(accountID)", for: "douyin.account.\(accountID).refreshToken")
+        secrets.set(String(Date().timeIntervalSince1970 + 3600),
+                    for: "douyin.account.\(accountID).tokenExpiry")
+        secrets.set("user_info,video.list",
+                    for: "douyin.account.\(accountID).authorizedScopes")
+        let index = try! JSONEncoder().encode([accountID])
+        secrets.set(String(data: index, encoding: .utf8)!,
+                    for: "douyin.accounts.index")
+        secrets.set(accountID, for: "douyin.accounts.current")
+        return DouyinManager(secrets: secrets, transport: transport)
+    }
+
+    func uniqueAccountID(_ prefix: String) -> String {
+        "\(prefix)-\(UUID().uuidString.prefix(8))"
+    }
+
+    // P0-2: works fetch failure keeps old works, counts and lastSync.
+    @MainActor
+    func testSyncFailureKeepsOldWorksCountsAndLastSync() async {
+        let accountID = uniqueAccountID("fail")
+        UserDefaults.standard.set(9, forKey: "douyin.counts.\(accountID).following")
+        let transport = FakeTransport { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/oauth/userinfo/") {
+                return FakeTransport.json(["data": ["nickname": "失败号"]])
+            }
+            if url.contains("/video/list/") {
+                return FakeTransport.json(["data": [
+                    "error_code": 999001, "description": "works unavailable"]])
+            }
+            if url.contains("/following/list/") {
+                return FakeTransport.json(["data": [
+                    "error_code": 999002, "description": "following unavailable"]])
+            }
+            if url.contains("/fans/list/") {
+                return FakeTransport.json(["data": ["list": [], "total": 5]])
+            }
+            return FakeTransport.json(["data": [:]])
+        }
+        let manager = makeLoggedInManager(accountID: accountID,
+                                          transport: transport)
+        XCTAssertEqual(manager.followingCount, 9)
+        XCTAssertNil(manager.lastSync)
+
+        let store = makeCleanStore()
+        store.switchAccount(namespace: accountID)
+        let old = VideoItem(id: "douyin-old", title: "旧作品", author: "失败号",
+                            authorID: accountID, source: .douyin)
+        store.videos = [old]
+        store.save()
+
+        let result = await manager.syncAll()
+        XCTAssertTrue(result.profileSucceeded)
+        XCTAssertFalse(result.videosSucceeded)
+        XCTAssertFalse(result.followingSucceeded)
+        XCTAssertTrue(result.fansSucceeded)
+        XCTAssertNil(result.syncedAt)
+        XCTAssertNil(manager.lastSync)
+        XCTAssertEqual(manager.followingCount, 9)
+        XCTAssertEqual(manager.fansCount, 5)
+
+        let applied = store.applyDouyinSync(result,
+                                            currentOpenID: manager.openID)
+        XCTAssertFalse(applied)
+        XCTAssertEqual(store.videos.map { $0.id }, ["douyin-old"])
+        store.clearAccountData(namespace: accountID)
+        store.switchAccount(namespace: "guest")
+    }
+
+    // P0-1: exchangeCode publishes the sync result; applying it (the
+    // RootView path) lands works in the account namespace / feed library.
+    @MainActor
+    func testLoginExchangePublishesAndAppliesWorks() async {
+        let accountID = uniqueAccountID("login")
+        let transport = FakeTransport { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/oauth/access_token/") {
+                return FakeTransport.json(["data": [
+                    "access_token": "tok", "refresh_token": "ref",
+                    "open_id": accountID, "expires_in": 3600,
+                    "refresh_expires_in": 7200,
+                    "scope": "user_info,video.list"]])
+            }
+            if url.contains("/oauth/userinfo/") {
+                return FakeTransport.json(["data": ["nickname": "登录号"]])
+            }
+            if url.contains("/video/list/") {
+                return FakeTransport.json(["data": [
+                    "list": [["item_id": "w1", "title": "登录作品",
+                              "share_url": "https://example.com/w1"]],
+                    "has_more": false, "cursor": 0]])
+            }
+            return FakeTransport.json(["data": ["list": [], "total": 3]])
+        }
+        let secrets = InMemorySecretStore()
+        let manager = DouyinManager(secrets: secrets, transport: transport)
+        manager.clientKey = "key"
+        manager.clientSecret = "secret"
+        let result = await manager.exchangeCode("code12345678")
+        XCTAssertNotNil(result)
+        XCTAssertEqual(manager.openID, accountID)
+        XCTAssertEqual(manager.authorizedScopes, "user_info,video.list")
+        XCTAssertNotNil(manager.tokenExpiryDate)
+        XCTAssertEqual(manager.pendingSyncResult?.id, result?.id)
+        XCTAssertEqual(result?.videos.count, 1)
+
+        let store = makeCleanStore()
+        let applied = store.applyDouyinSync(result!,
+                                            currentOpenID: manager.openID)
+        manager.consumeSyncResult(id: result!.id)
+        XCTAssertTrue(applied)
+        XCTAssertNil(manager.pendingSyncResult)
+        XCTAssertEqual(store.accountNamespace, accountID)
+        XCTAssertTrue(store.videos.contains {
+            $0.source == .douyin && $0.title == "登录作品"
+        })
+        // Scopes/expiry persisted per account across manager instances.
+        let reloaded = DouyinManager(secrets: secrets, transport: transport)
+        XCTAssertEqual(reloaded.authorizedScopes, "user_info,video.list")
+        XCTAssertNotNil(reloaded.tokenExpiryDate)
+        XCTAssertNotNil(reloaded.lastSync)
+        store.clearAccountData(namespace: accountID)
+        store.switchAccount(namespace: "guest")
+    }
+
+    // Multi-account: legacy migration, add second account, isolation of
+    // counts/lastSync/library, switching back.
+    @MainActor
+    func testMultiAccountMigrationIsolationAndSwitch() async {
+        let accountA = uniqueAccountID("multiA")
+        let accountB = uniqueAccountID("multiB")
+        UserDefaults.standard.set(7, forKey: "douyin.counts.\(accountA).following")
+        let secrets = InMemorySecretStore()
+        secrets.set("tok-a", for: "douyin.accessToken")
+        secrets.set("ref-a", for: "douyin.refreshToken")
+        secrets.set(accountA, for: "douyin.openID")
+        secrets.set(String(Date().timeIntervalSince1970 + 3600),
+                    for: "douyin.tokenExpiry")
+        let transport = FakeTransport { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/oauth/access_token/") {
+                return FakeTransport.json(["data": [
+                    "access_token": "tok-b", "refresh_token": "ref-b",
+                    "open_id": accountB, "expires_in": 3600,
+                    "scope": "user_info,video.list"]])
+            }
+            if url.contains("/oauth/userinfo/") {
+                return FakeTransport.json(["data": ["nickname": "账号B"]])
+            }
+            if url.contains("/video/list/") {
+                return FakeTransport.json(["data": [
+                    "list": [["item_id": "b1", "title": "B的作品"]],
+                    "has_more": false, "cursor": 0]])
+            }
+            if url.contains("/following/list/") {
+                return FakeTransport.json(["data": ["list": [], "total": 3]])
+            }
+            return FakeTransport.json(["data": ["list": [], "total": 4]])
+        }
+        let manager = DouyinManager(secrets: secrets, transport: transport)
+        // Migrated: namespaced, legacy slot gone, A active with its counts.
+        XCTAssertEqual(manager.openID, accountA)
+        XCTAssertNil(secrets.get("douyin.accessToken"))
+        XCTAssertEqual(secrets.get("douyin.account.\(accountA).accessToken"), "tok-a")
+        XCTAssertEqual(manager.accounts.count, 1)
+        XCTAssertEqual(manager.followingCount, 7)
+        XCTAssertNil(manager.lastSync)
+
+        manager.clientKey = "key"
+        manager.clientSecret = "secret"
+        let result = await manager.exchangeCode("code12345678")
+        XCTAssertEqual(manager.openID, accountB)
+        XCTAssertEqual(manager.accounts.count, 2)
+        XCTAssertEqual(manager.followingCount, 3)
+        XCTAssertEqual(manager.fansCount, 4)
+        XCTAssertNotNil(manager.lastSync)
+
+        let store = makeCleanStore()
+        XCTAssertTrue(store.applyDouyinSync(result!,
+                                            currentOpenID: manager.openID))
+        XCTAssertTrue(store.videos.contains { $0.title == "B的作品" })
+        // A's library does not contain B's works.
+        store.switchAccount(namespace: accountA)
+        XCTAssertFalse(store.videos.contains { $0.title == "B的作品" })
+
+        // Switch back to A: its counts/lastSync are its own.
+        XCTAssertTrue(manager.switchAccount(openID: accountA))
+        XCTAssertEqual(manager.openID, accountA)
+        XCTAssertEqual(manager.followingCount, 7)
+        XCTAssertNil(manager.fansCount)
+        XCTAssertNil(manager.lastSync)
+        // Unknown / unauthorized accounts cannot be switched to.
+        XCTAssertFalse(manager.switchAccount(openID: "no-such-account"))
+        store.clearAccountData(namespace: accountA)
+        store.clearAccountData(namespace: accountB)
+        store.switchAccount(namespace: "guest")
+    }
+
+    // P0-3: invalidation clears profile/openID/counts/scopes/expiry display.
+    @MainActor
+    func testInvalidationClearsDisplayState() async {
+        let accountID = uniqueAccountID("invalid")
+        let transport = FakeTransport { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/oauth/userinfo/") {
+                return FakeTransport.json(["data": ["nickname": "失效号"]])
+            }
+            if url.contains("/video/list/") {
+                return FakeTransport.json(["data": [
+                    "list": [["item_id": "x1", "title": "作品"]],
+                    "has_more": false, "cursor": 0]])
+            }
+            return FakeTransport.json(["data": ["list": [], "total": 6]])
+        }
+        let manager = makeLoggedInManager(accountID: accountID,
+                                          transport: transport)
+        _ = await manager.syncAll()
+        XCTAssertEqual(manager.profile?.nickname, "失效号")
+        XCTAssertEqual(manager.followingCount, 6)
+        XCTAssertFalse(manager.authorizedScopes.isEmpty)
+
+        transport.handler = { _ in
+            FakeTransport.json(["data": [
+                "error_code": 10008, "description": "access_token expired"]])
+        }
+        let result = await manager.syncAll()
+        XCTAssertFalse(result.videosSucceeded)
+        XCTAssertTrue(manager.needsReauthorization)
+        XCTAssertFalse(manager.isLoggedIn)
+        XCTAssertNil(manager.profile)
+        XCTAssertEqual(manager.openID, "")
+        XCTAssertNil(manager.followingCount)
+        XCTAssertNil(manager.fansCount)
+        XCTAssertEqual(manager.authorizedScopes, "")
+        XCTAssertNil(manager.tokenExpiryDate)
+        XCTAssertNil(manager.lastSync)
+        // Entry kept for re-authorize, marked unauthorized.
+        XCTAssertEqual(manager.accounts.count, 1)
+        XCTAssertEqual(manager.accounts.first?.isAuthorized, false)
+        XCTAssertFalse(manager.switchAccount(openID: accountID))
+    }
+
+    // Keychain write failure during exchange: no half-login.
+    @MainActor
+    func testExchangeKeychainFailureRollsBack() async {
+        let secrets = InMemorySecretStore()
+        let transport = FakeTransport { _ in
+            FakeTransport.json(["data": [
+                "access_token": "tok", "open_id": "open-x",
+                "expires_in": 3600]])
+        }
+        let manager = DouyinManager(secrets: secrets, transport: transport)
+        manager.clientKey = "key"
+        manager.clientSecret = "secret"
+        secrets.failWrites = true
+        let result = await manager.exchangeCode("code12345678")
+        XCTAssertNil(result)
+        XCTAssertFalse(manager.isLoggedIn)
+        XCTAssertTrue(manager.accounts.isEmpty)
+        XCTAssertTrue(manager.lastError.contains("Keychain"))
+    }
+
+    func testMaskedAuthorizationID() {
+        XCTAssertEqual(DouyinProfile.maskAuthorizationID("abcdefgh12345678"),
+                       "abcd…5678")
+        XCTAssertEqual(DouyinProfile.maskAuthorizationID("abc123"), "ab…23")
+        XCTAssertEqual(DouyinProfile.maskAuthorizationID(""), "未知")
+        let label = DouyinProfile.maskedAuthorizationIDLabel("abcdefgh12345678")
+        XCTAssertTrue(label.contains("授权 ID"))
+        XCTAssertTrue(label.contains("非抖音号"))
+        XCTAssertFalse(label.contains("abcdefgh12345678"))
+    }
+
+    func testInteractionSourceLabels() {
+        let douyinVideo = VideoItem(id: "d1", title: "作品", author: "我",
+                                    source: .douyin,
+                                    originalURL: "https://example.com/v")
+        let caption = InteractionSource.caption(for: douyinVideo)
+        XCTAssertTrue(caption.contains("官方计数"))
+        XCTAssertTrue(caption.contains("本地互动"))
+        XCTAssertTrue(caption.contains("官方未开放"))
+        XCTAssertEqual(InteractionSource.shareLabel(for: douyinVideo,
+                                                    hasLocalFile: false),
+                       "分享·原链接")
+        let sample = AppStore.sampleVideos()[0]
+        XCTAssertTrue(InteractionSource.caption(for: sample).contains("示例"))
+        XCTAssertTrue(InteractionSource.caption(for: sample).contains("不计入"))
+        let local = VideoItem(id: "l1", title: "本地", author: "我",
+                              source: .local, localFileName: "a.mp4")
+        XCTAssertEqual(InteractionSource.shareLabel(for: local,
+                                                    hasLocalFile: true),
+                       "分享·本地文件")
+        XCTAssertTrue(InteractionSource.shareText(for: local).contains("本地导入"))
+        // Feed channels never promise a recommendation feed.
+        XCTAssertFalse(FeedChannel.allCases.contains { $0.rawValue.contains("推荐") })
+        XCTAssertTrue(FeedChannel.allCases.contains(.authorizedWorks))
+        XCTAssertEqual(FeedChannel.initialFromLaunchArguments(
+            ["app", "-initialFeedChannel", "authorized"]), .authorizedWorks)
+        XCTAssertEqual(FeedChannel.initialFromLaunchArguments(["app"]), .all)
+    }
+
+    @MainActor
+    func testSampleTombstoneCommentToggleAndFollowMigration() {
+        let store = makeCleanStore()
+        let ns = uniqueAccountID("store")
+        store.switchAccount(namespace: ns)
+        let samples = AppStore.sampleVideos()
+        store.videos = samples
+        store.deleteVideo(samples[0])
+        XCTAssertTrue(store.deletedSampleIDs.contains(samples[0].id))
+        store.switchAccount(namespace: "guest")
+        store.switchAccount(namespace: ns)
+        XCTAssertTrue(store.deletedSampleIDs.contains(samples[0].id))
+        XCTAssertFalse(store.videos.contains { $0.id == samples[0].id })
+
+        // Comment like is a true toggle.
+        store.addComment(videoID: "v1", text: "好", author: "我")
+        let comment = store.commentsFor("v1")[0]
+        store.toggleCommentLike(comment)
+        XCTAssertEqual(store.commentsFor("v1")[0].likeCount, 1)
+        XCTAssertTrue(store.commentsFor("v1")[0].likedByMe)
+        store.toggleCommentLike(store.commentsFor("v1")[0])
+        XCTAssertEqual(store.commentsFor("v1")[0].likeCount, 0)
+        XCTAssertFalse(store.commentsFor("v1")[0].likedByMe)
+
+        // Legacy name follow migrates to authorID when unambiguous.
+        let work = VideoItem(id: "w1", title: "作品", author: "张三",
+                             authorID: "author-1", source: .douyin)
+        store.videos = [work]
+        store.followedAuthors = ["张三"]
+        store.followedAuthorIDs = []
+        XCTAssertTrue(store.migrateFollowedAuthorsToIDs())
+        XCTAssertTrue(store.followedAuthors.isEmpty)
+        XCTAssertTrue(store.isFollowing(work))
+        XCTAssertEqual(store.followedAuthorNames, ["张三"])
+        // Ambiguous same-name authors stay as legacy name follows.
+        store.videos = [
+            VideoItem(id: "w2", title: "a", author: "李四",
+                      authorID: "author-2", source: .douyin),
+            VideoItem(id: "w3", title: "b", author: "李四",
+                      authorID: "author-3", source: .douyin)
+        ]
+        store.followedAuthors = ["李四"]
+        XCTAssertFalse(store.migrateFollowedAuthorsToIDs())
+        XCTAssertTrue(store.followedAuthors.contains("李四"))
+        store.clearAccountData(namespace: ns)
+        store.switchAccount(namespace: "guest")
+    }
+
+    // Agent: sync tool, works limit, summary title, account status.
+    @MainActor
+    func testAgentSyncLimitTitleAndAccountStatus() async {
+        let accountID = uniqueAccountID("agent")
+        let transport = FakeTransport { request in
+            let url = request.url?.absoluteString ?? ""
+            if url.contains("/oauth/userinfo/") {
+                return FakeTransport.json(["data": ["nickname": "Agent号"]])
+            }
+            if url.contains("/video/list/") {
+                return FakeTransport.json(["data": [
+                    "list": [["item_id": "s1", "title": "同步作品一"],
+                             ["item_id": "s2", "title": "同步作品二"],
+                             ["item_id": "s3", "title": "同步作品三"]],
+                    "has_more": false, "cursor": 0]])
+            }
+            return FakeTransport.json(["data": ["list": [], "total": 2]])
+        }
+        let manager = makeLoggedInManager(accountID: accountID,
+                                          transport: transport)
+        let store = makeCleanStore()
+        store.switchAccount(namespace: accountID)
+
+        let syncTool = AgentToolRegistry.tool(id: "syncDouyin")!
+        let synced = await syncTool.runOutcome(store, manager, "同步抖音数据", [:])
+        XCTAssertEqual(synced.status, .succeeded)
+        XCTAssertTrue(synced.text.contains("最后同步"))
+        XCTAssertEqual(store.videos.filter { $0.source == .douyin }.count, 3)
+
+        // works limit really limits.
+        XCTAssertEqual(AgentToolRegistry.worksLimit([:]), 10)
+        XCTAssertEqual(AgentToolRegistry.worksLimit(["limit": "2"]), 2)
+        XCTAssertEqual(AgentToolRegistry.worksLimit(["limit": "999"]), 50)
+        XCTAssertEqual(AgentToolRegistry.worksLimit(["limit": "0"]), 1)
+        let worksTool = AgentToolRegistry.tool(id: "works")!
+        let limited = await worksTool.runOutcome(
+            store, manager, "列作品", ["limit": "2"])
+        XCTAssertEqual(limited.status, .succeeded)
+        XCTAssertTrue(limited.text.contains("同步作品二"))
+        XCTAssertFalse(limited.text.contains("同步作品三"))
+        XCTAssertTrue(limited.text.contains("来源：抖音官方授权同步"))
+        XCTAssertTrue(limited.text.contains("最后同步"))
+
+        // summary title really selects; unknown title is noData.
+        let summaryTool = AgentToolRegistry.tool(id: "summary")!
+        let picked = await summaryTool.runOutcome(
+            store, manager, "总结", ["title": "作品二"])
+        XCTAssertTrue(picked.text.contains("同步作品二"))
+        let missing = await summaryTool.runOutcome(
+            store, manager, "总结", ["title": "不存在的标题xyz"])
+        XCTAssertEqual(missing.status, .noData)
+        XCTAssertTrue(missing.text.contains("暂无数据"))
+
+        // accountStatus: masked ID, scopes, never the full open_id.
+        let statusTool = AgentToolRegistry.tool(id: "accountStatus")!
+        let status = await statusTool.runOutcome(store, manager, "账号状态", [:])
+        XCTAssertEqual(status.status, .succeeded)
+        XCTAssertTrue(status.text.contains("非抖音号"))
+        XCTAssertTrue(status.text.contains("user_info,video.list"))
+        XCTAssertFalse(status.text.contains(accountID))
+
+        // Local-mode prompt limit parsing.
+        XCTAssertEqual(AgentEngine.promptWorksLimit("分析我最近十条作品"), 10)
+        XCTAssertEqual(AgentEngine.promptWorksLimit("最近 5 条作品"), 5)
+        XCTAssertNil(AgentEngine.promptWorksLimit("分析作品数据"))
+        store.clearAccountData(namespace: accountID)
+        store.switchAccount(namespace: "guest")
     }
 }

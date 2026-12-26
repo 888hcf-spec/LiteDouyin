@@ -21,10 +21,10 @@ struct FriendsView: View {
     @State private var syncMessage = ""
 
     private var followedAuthors: [String] {
-        store.followedAuthors.sorted()
+        store.followedAuthorNames
     }
     private var followedWorks: [VideoItem] {
-        store.videos.filter { store.followedAuthors.contains($0.author) }
+        store.videos.filter { store.isFollowing($0) }
     }
     private var visibleWorks: [VideoItem] {
         guard let selectedAuthor else { return followedWorks }
@@ -53,7 +53,7 @@ struct FriendsView: View {
                 ToolbarItem(placement: .topBarTrailing) { SearchEntryButton() }
             }
             .sheet(item: $detailVideo) { VideoDetailView(video: $0) }
-            .onChange(of: store.followedAuthors) { _, authors in
+            .onChange(of: store.followedAuthorNames) { _, authors in
                 if let selectedAuthor, !authors.contains(selectedAuthor) {
                     self.selectedAuthor = nil
                 }
@@ -78,15 +78,19 @@ struct FriendsView: View {
                         .font(.caption)
                         .foregroundStyle(douyin.loginState == .loggedIn
                                          ? LDTheme.success : LDTheme.warning)
+                    if douyin.isLoggedIn {
+                        Text(douyin.maskedAuthorizationIDLabel)
+                            .font(.caption2).foregroundStyle(LDTheme.textSecondary)
+                    }
                 }
                 Spacer()
             }
             HStack(spacing: 10) {
-                statChip(value: douyin.followingCount.map(String.init) ?? "未知",
+                statChip(value: douyin.followingCount.map(String.init) ?? "—",
                          label: "抖音关注")
-                statChip(value: douyin.fansCount.map(String.init) ?? "未知",
+                statChip(value: douyin.fansCount.map(String.init) ?? "—",
                          label: "抖音粉丝")
-                statChip(value: "\(store.followedAuthors.count)",
+                statChip(value: "\(store.localFollowCount)",
                          label: "本地关注")
             }
             if douyin.isLoggedIn {
@@ -205,7 +209,9 @@ struct FriendsView: View {
             }
             .buttonStyle(.plain)
             Button {
-                store.toggleFollow(author: author)
+                // Unfollow by stable authorID when known, else legacy name.
+                let authorID = works.first(where: { !$0.authorID.isEmpty })?.authorID ?? ""
+                store.toggleFollow(author: author, authorID: authorID)
             } label: {
                 Text("取消关注").font(.caption.weight(.semibold))
                     .foregroundStyle(LDTheme.textSecondary)
@@ -296,15 +302,16 @@ struct FriendsView: View {
         }
     }
 
-    /// Same sync path as the profile page: official authorized works
-    /// replace the Douyin-sourced library; counts refresh inside
-    /// `DouyinManager.syncAll()`.
+    /// Same sync path as the profile page: structured result, works
+    /// replaced only on success, failure keeps the old library.
     private func sync() async {
-        let videos = await douyin.syncAll()
-        if douyin.isLoggedIn {
-            store.replaceDouyinVideos(videos)
-            syncMessage = "同步完成：作品 \(videos.count) 条，关注 / 粉丝总数已更新（离线统计）。"
-            store.notify(title: "抖音数据同步完成", body: "作品 \(videos.count) 条已更新（离线统计）。")
+        let result = await douyin.syncAll()
+        let applied = store.applyDouyinSync(result, currentOpenID: douyin.openID)
+        douyin.consumeSyncResult(id: result.id)
+        syncMessage = result.summaryText
+        if applied {
+            store.notify(title: "抖音数据同步完成",
+                         body: "作品 \(result.videos.count) 条已更新（离线统计）。")
         }
     }
 }

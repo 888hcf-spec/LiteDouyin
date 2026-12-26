@@ -1,10 +1,32 @@
 import SwiftUI
 import PhotosUI
 
+/// Feed channels (v1.4.0): named after their real source, never "推荐" —
+/// the official Douyin recommendation feed is not open to third parties.
 enum FeedChannel: String, CaseIterable {
-    case recommend = "推荐"
-    case following = "关注"
+    case all = "全部"
+    case authorizedWorks = "授权作品"
+    case followingLocal = "关注·本地"
     case local = "本地"
+
+    var sourceNote: String {
+        switch self {
+        case .all: return "全部来源：授权/本地/直链/示例"
+        case .authorizedWorks: return "来源：授权作品（非推荐）"
+        case .followingLocal: return "来源：本地关注（本机）"
+        case .local: return "来源：本地导入（本机）"
+        }
+    }
+    /// CI/debug launch override: -initialFeedChannel all|authorized|following|local
+    static func initialFromLaunchArguments(
+        _ arguments: [String] = ProcessInfo.processInfo.arguments) -> FeedChannel {
+        switch AppStore.launchArgumentValue("-initialFeedChannel", arguments) {
+        case "authorized": return .authorizedWorks
+        case "following": return .followingLocal
+        case "local": return .local
+        default: return .all
+        }
+    }
 }
 
 /// Full-screen vertical paging feed with real AVPlayer playback.
@@ -15,7 +37,8 @@ struct FeedView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var douyin: DouyinManager
     @StateObject private var player = PlayerController()
-    @State private var channel: FeedChannel = .recommend
+    @State private var channel: FeedChannel =
+        FeedChannel.initialFromLaunchArguments()
     @State private var currentID: String?
     @State private var commentVideo: VideoItem?
     @State private var showPublish = false
@@ -28,10 +51,12 @@ struct FeedView: View {
 
     var feedVideos: [VideoItem] {
         switch channel {
-        case .recommend:
+        case .all:
             return store.videos
-        case .following:
-            return store.videos.filter { store.followedAuthors.contains($0.author) }
+        case .authorizedWorks:
+            return store.videos.filter { $0.source == .douyin }
+        case .followingLocal:
+            return store.videos.filter { store.isFollowing($0) }
         case .local:
             return store.videos.filter { $0.source == .local }
         }
@@ -55,10 +80,10 @@ struct FeedView: View {
             }
             .sheet(isPresented: $showPublish) { PublishView() }
             .sheet(isPresented: $showAddLink) { AddLinkView() }
-            .alert("关于推荐流", isPresented: $showChannelNote) {
+            .alert("关于内容来源", isPresented: $showChannelNote) {
                 Button("知道了", role: .cancel) {}
             } message: {
-                Text("抖音官方开放平台未开放推荐流/同城流接口。轻抖首页只播放：抖音授权作品、你导入的本地视频、手动添加的直链，以及明确标注的示例源。绝不冒充官方推荐。")
+                Text("抖音官方开放平台未开放推荐流/同城流接口，所以这里没有「推荐」频道。轻抖首页只播放：抖音授权作品（本人作品）、你导入的本地视频、手动添加的直链，以及明确标注的示例源。绝不冒充官方推荐。")
             }
             .onAppear {
                 // Cold start may begin under the sidebar / Agent cover
@@ -78,6 +103,11 @@ struct FeedView: View {
                 loadCurrent()
             }
             .onChange(of: currentID) { _, _ in loadCurrent() }
+            // Works landing from a login/manual sync while the feed is
+            // showing: start playing instead of staying on the empty state.
+            .onChange(of: store.videos.map { $0.id }) { _, _ in
+                if store.selectedTab == 0 && !overlayOpen { loadCurrent() }
+            }
         }
     }
 
@@ -108,8 +138,8 @@ struct FeedView: View {
     }
 
     /// Top chrome over the immersive video: sidebar menu (left, glass
-    /// circle), channel capsule （推荐 / 关注 / 本地）, search and the
-    /// publish entry. Infrequent actions （关于推荐流说明、添加直链） sit
+    /// circle), channel capsule （全部 / 授权作品 / 关注·本地 / 本地）, search and the
+    /// publish entry. Infrequent actions （关于内容来源、添加直链） sit
     /// in a smaller second row so the main row never crowds on narrow
     /// phones. Messages live on tab 2 now, so there is no bell here.
     private var topBar: some View {
@@ -122,10 +152,10 @@ struct FeedView: View {
                             Button(ch.rawValue) {
                                 withAnimation(.easeInOut(duration: 0.2)) { channel = ch }
                             }
-                                .font(.subheadline.weight(channel == ch ? .bold : .regular))
+                                .font(.footnote.weight(channel == ch ? .bold : .regular))
                                 .foregroundStyle(channel == ch ? LDTheme.textOnVideo
                                                                : LDTheme.textOnVideoSecondary)
-                                .padding(.horizontal, 12).frame(minHeight: 36)
+                                .padding(.horizontal, 9).frame(minHeight: 36)
                                 .background(channel == ch ? Color.white.opacity(0.18) : Color.clear,
                                             in: Capsule())
                         }
@@ -144,13 +174,18 @@ struct FeedView: View {
                 .accessibilityLabel("发布")
             }
             HStack(spacing: 8) {
-                Spacer()
+                Text(sourceSyncNote)
+                    .font(.caption2).foregroundStyle(LDTheme.textOnVideoSecondary)
+                    .lineLimit(1).minimumScaleFactor(0.75)
+                    .padding(.horizontal, 9).padding(.vertical, 5)
+                    .glassCapsule()
+                Spacer(minLength: 0)
                 Button { showChannelNote = true } label: {
                     Image(systemName: "info.circle")
                         .foregroundStyle(LDTheme.textOnVideo)
                         .frame(width: 36, height: 36).glassCircle()
                 }
-                .accessibilityLabel("关于推荐流")
+                .accessibilityLabel("关于内容来源")
                 Button { showAddLink = true } label: {
                     Image(systemName: "link")
                         .foregroundStyle(LDTheme.textOnVideo)
@@ -164,20 +199,73 @@ struct FeedView: View {
         .padding(.top, 6)
     }
 
+    /// Channel source + last-sync hint shown under the channel capsule.
+    private var sourceSyncNote: String {
+        var note = channel.sourceNote
+        if channel == .authorizedWorks || channel == .all {
+            if let sync = douyin.lastSync {
+                note += " · 最后同步 \(Format.date(sync))"
+            } else if douyin.isLoggedIn {
+                note += " · 尚未同步"
+            } else {
+                note += " · 未登录，暂无授权作品"
+            }
+        }
+        return note
+    }
+
     private var emptyState: some View {
         VStack(spacing: 14) {
             MascotView(state: .idle, size: 88)
-            Text(channel == .following ? "还没有关注作者的视频" : "这里还没有视频")
+            Text(emptyTitle)
                 .font(.headline).foregroundStyle(LDTheme.textOnVideo)
-            Text(channel == .following
-                 ? "在视频右侧点头像下方的「+」关注作者（本地关注），或登录抖音同步作品。"
-                 : "导入本地视频、添加直链，或登录抖音同步授权作品。")
+            Text(emptyMessage)
                 .font(.subheadline).foregroundStyle(LDTheme.textOnVideoSecondary)
                 .multilineTextAlignment(.center).padding(.horizontal, 32)
+            if channel == .authorizedWorks {
+                if douyin.isLoggedIn {
+                    Button(douyin.isSyncing ? "同步中…" : "同步授权作品") {
+                        Task {
+                            let result = await douyin.syncAll()
+                            store.applyDouyinSync(result,
+                                                  currentOpenID: douyin.openID)
+                            douyin.consumeSyncResult(id: result.id)
+                        }
+                    }
+                    .buttonStyle(.ldPrimary)
+                    .disabled(douyin.isSyncing)
+                } else {
+                    Button("去登录抖音（官方授权）") { store.selectedTab = 3 }
+                        .buttonStyle(.ldPrimary)
+                }
+            }
             Button("导入 / 发布视频") { showPublish = true }
-                .buttonStyle(.ldPrimary)
+                .buttonStyle(.ldSecondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyTitle: String {
+        switch channel {
+        case .authorizedWorks: return "暂无授权作品"
+        case .followingLocal: return "还没有本地关注作者的视频"
+        case .local: return "暂无本地导入视频"
+        case .all: return "这里还没有视频"
+        }
+    }
+    private var emptyMessage: String {
+        switch channel {
+        case .authorizedWorks:
+            return douyin.isLoggedIn
+                ? "暂无数据：点下方「同步授权作品」拉取本人作品（需 video.list 能力审核通过）。同步失败会保留旧作品，不会清空。"
+                : "暂无数据：登录抖音官方授权并同步后，本人作品会出现在这里。推荐流官方未开放，这里不会用示例冒充。"
+        case .followingLocal:
+            return "在视频右侧点头像下方的「+」关注作者（本地关注，仅本机），其已入库作品会汇总到这里。"
+        case .local:
+            return "导入相册/文件中的自有视频后，会在这里播放（本机数据）。"
+        case .all:
+            return "导入本地视频、添加直链，或登录抖音同步授权作品。"
+        }
     }
 
     private var overlayOpen: Bool {
@@ -270,8 +358,14 @@ struct VideoPageView: View {
                     Image(systemName: "exclamationmark.triangle").font(.title)
                     Text("播放失败：\(player.loadError)").font(.caption)
                         .multilineTextAlignment(.center).padding(.horizontal, 24)
+                    Button("重试播放") {
+                        player.load(videoID: video.id,
+                                    url: store.playableURL(for: video))
+                    }
+                    .buttonStyle(.ldPrimary)
                 }
                 .foregroundStyle(LDTheme.textOnVideo)
+                .padding(16).glassRounded()
             }
             if !video.isPlayable {
                 VStack(spacing: 10) {
@@ -355,13 +449,11 @@ struct VideoPageView: View {
                     .glassCapsule()
             }
             .foregroundStyle(LDTheme.textOnVideo)
-            // 计数口径：抖音作品的赞/评论数是抖音数据，本地点赞单独标注；
-            // 非抖音作品只有本地互动，计数仅在本机；示例互动不计入
-            // 个人页喜欢/收藏计数。
-            Text(video.source == .sample
-                 ? "示例 · 本地互动（不计入喜欢/收藏）"
-                 : (video.source == .douyin ? "抖音数据 · ♥ 本地" : "本地互动"))
+            // 互动三类标注：官方计数（最近同步）/ 本地互动（仅本机）/
+            // 抖音侧互动官方未开放。示例互动不计入喜欢/收藏计数。
+            Text(InteractionSource.caption(for: video))
                 .font(.caption2).foregroundStyle(LDTheme.textOnVideoSecondary)
+                .lineLimit(2)
                 .padding(.horizontal, 7).padding(.vertical, 2)
                 .glassCapsule()
         }
@@ -373,9 +465,9 @@ struct VideoPageView: View {
             VStack(spacing: 4) {
                 AvatarView(urlString: video.avatarURL, name: video.author, size: 48, immersive: true)
                 Button {
-                    store.toggleFollow(author: video.author)
+                    store.toggleFollow(video)
                 } label: {
-                    Image(systemName: store.followedAuthors.contains(video.author) ? "checkmark" : "plus")
+                    Image(systemName: store.isFollowing(video) ? "checkmark" : "plus")
                         .font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
                         .padding(4).background(LDTheme.accentPinkOnVideo, in: Circle())
                 }
@@ -403,17 +495,21 @@ struct VideoPageView: View {
             }
             if let shareURL = shareURL {
                 ShareLink(item: shareURL) {
-                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: LDTheme.textOnVideo, label: "分享")
+                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: LDTheme.textOnVideo, label: shareLabel)
                 }
             } else {
-                ShareLink(item: "\(video.title) —— 来自轻抖") {
-                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: LDTheme.textOnVideo, label: "分享")
+                ShareLink(item: InteractionSource.shareText(for: video)) {
+                    railLabel(icon: "arrowshape.turn.up.right.fill", tint: LDTheme.textOnVideo, label: shareLabel)
                 }
             }
         }
         .padding(.bottom, 8)
     }
 
+    private var shareLabel: String {
+        InteractionSource.shareLabel(
+            for: video, hasLocalFile: store.localFileURL(for: video) != nil)
+    }
     private var shareURL: URL? {
         if !video.originalURL.isEmpty { return URL(string: video.originalURL) }
         if !video.playURL.isEmpty { return URL(string: video.playURL) }
@@ -478,10 +574,13 @@ struct CommentsView: View {
                             Button {
                                 store.toggleCommentLike(comment)
                             } label: {
-                                Label("\(comment.likeCount)", systemImage: "heart")
+                                Label("\(comment.likeCount)",
+                                      systemImage: comment.likedByMe ? "heart.fill" : "heart")
                                     .font(.caption)
-                                    .foregroundStyle(LDTheme.textSecondary)
+                                    .foregroundStyle(comment.likedByMe
+                                        ? LDTheme.accentPink : LDTheme.textSecondary)
                             }
+                            .accessibilityLabel(comment.likedByMe ? "取消点赞评论" : "点赞评论（本地）")
                         }
                         if !comment.replyToID.isEmpty {
                             Text("回复一条评论").font(.caption2).foregroundStyle(LDTheme.textSecondary)

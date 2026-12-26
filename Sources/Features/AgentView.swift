@@ -723,7 +723,7 @@ struct AgentView: View {
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .glassCapsule()
             }
-            Button { agent.confirmPending() } label: {
+            Button { Task { await agent.confirmPending() } } label: {
                 Text("确认")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Color.white)

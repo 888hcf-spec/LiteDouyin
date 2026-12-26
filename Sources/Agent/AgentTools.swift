@@ -25,13 +25,14 @@ struct AgentTool: Identifiable {
     var needsConfirmation: Bool = false
     /// Arguments come from the model tool call (or empty in local mode);
     /// prompt is the original user text for local deterministic mode.
-    var runOutcome: @MainActor (AppStore, DouyinManager, String, [String: String]) -> ToolOutcome
+    /// Async since v1.4.0: syncDouyin really awaits the official APIs.
+    var runOutcome: @MainActor (AppStore, DouyinManager, String, [String: String]) async -> ToolOutcome
 
     /// Text-only compatibility wrapper over runOutcome.
-    var run: @MainActor (AppStore, DouyinManager, String, [String: String]) -> String {
+    var run: @MainActor (AppStore, DouyinManager, String, [String: String]) async -> String {
         let outcome = runOutcome
         return { store, douyin, prompt, args in
-            outcome(store, douyin, prompt, args).text
+            await outcome(store, douyin, prompt, args).text
         }
     }
 
@@ -52,28 +53,36 @@ enum AgentToolRegistry {
                     status: .noData)
             }
             var lines = ["昵称：\(p.nickname)", "简介：\(p.signature.isEmpty ? "（未填写）" : p.signature)"]
+            lines.append(douyin.maskedAuthorizationIDLabel)
             if !p.city.isEmpty { lines.append("地区：\(p.province) \(p.city)") }
-            if let f = douyin.followingCount { lines.append("关注：\(f)") }
-            if let f = douyin.fansCount { lines.append("粉丝：\(f)") }
-            if let sync = douyin.lastSync { lines.append("最近同步：\(Format.date(sync))（缓存数据，非实时）") }
+            lines.append("关注：\(douyin.followingCount.map(String.init) ?? "未知（接口未返回总数）")")
+            lines.append("粉丝：\(douyin.fansCount.map(String.init) ?? "未知（接口未返回总数）")")
+            lines.append("授权范围：\(douyin.authorizedScopes.isEmpty ? "接口未返回（未知）" : douyin.authorizedScopes)")
+            if let expiry = douyin.tokenExpiryDate {
+                lines.append("授权到期：\(Format.date(expiry))")
+            }
+            lines.append(sourceLine(douyin))
             return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
         },
         AgentTool(id: "works", title: "读取作品列表",
-                  keywords: ["作品", "视频列表", "最近十条", "最近的视频", "发布了什么"]) { store, _, _, _ in
+                  keywords: ["作品", "视频列表", "最近十条", "最近的视频", "发布了什么"]) { store, douyin, _, args in
             let works = store.videos.filter { $0.source == .douyin }
             if works.isEmpty {
                 return ToolOutcome(
-                    text: "暂无已同步的抖音作品。登录并同步后（scope video.list），这里会列出真实作品；在那之前我不会用示例数据冒充你的作品。",
+                    text: "暂无数据：没有已同步的抖音作品。登录并同步后（scope video.list），这里会列出真实作品；在那之前我不会用示例数据冒充你的作品。",
                     status: .noData)
             }
-            let text = works.prefix(10).enumerated().map { i, v in
+            let limit = worksLimit(args)
+            var lines = ["已同步授权作品 \(works.count) 条，显示前 \(min(limit, works.count)) 条（官方离线统计）："]
+            lines += works.prefix(limit).enumerated().map { i, v in
                 "\(i + 1). 《\(v.title)》播放 \(Format.compactNumber(v.playCount)) · 赞 \(Format.compactNumber(v.likeCount)) · 评论 \(Format.compactNumber(v.commentCount)) · 分享 \(Format.compactNumber(v.shareCount))（\(Format.date(v.createdAt))）"
-            }.joined(separator: "\n")
-            return ToolOutcome(text: text, status: .succeeded)
+            }
+            lines.append(sourceLine(douyin))
+            return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
         },
         AgentTool(id: "analyze", title: "作品数据分析",
-                  keywords: ["分析", "播放量", "为什么下降", "效果最好", "数据", "运营", "趋势"]) { store, _, _, _ in
-            analyzeWorks(store: store)
+                  keywords: ["分析", "播放量", "为什么下降", "效果最好", "数据", "运营", "趋势"]) { store, douyin, _, _ in
+            analyzeWorks(store: store, douyin: douyin)
         },
         AgentTool(id: "favorites", title: "整理收藏",
                   keywords: ["收藏", "喜欢", "整理"]) { store, _, _, _ in
@@ -97,6 +106,7 @@ enum AgentToolRegistry {
             for (tag, titles) in byTag.sorted(by: { $0.value.count > $1.value.count }) {
                 lines.append("· \(tag)（\(titles.count)）：\(titles.prefix(5).joined(separator: "；"))")
             }
+            lines.append("来源：轻抖本机数据（本地喜欢/收藏，不与抖音同步）。")
             return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
         },
         AgentTool(id: "local", title: "本地视频列表",
@@ -106,14 +116,15 @@ enum AgentToolRegistry {
                 return ToolOutcome(text: "本地还没有导入的视频。可以在首页点「+」发布入口，或在工具箱里导入。",
                                    status: .noData)
             }
-            let text = locals.enumerated().map { i, v in
+            var lines = locals.enumerated().map { i, v in
                 "\(i + 1). 《\(v.title)》时长 \(Format.duration(v.durationSeconds))"
-            }.joined(separator: "\n")
-            return ToolOutcome(text: text, status: .succeeded)
+            }
+            lines.append("来源：本机导入视频（本地数据）。")
+            return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
         },
         AgentTool(id: "summary", title: "视频总结",
-                  keywords: ["总结", "蒸馏", "概括", "讲了什么"]) { store, _, prompt, _ in
-            summarize(store: store, prompt: prompt)
+                  keywords: ["总结", "蒸馏", "概括", "讲了什么"]) { store, _, prompt, args in
+            summarize(store: store, prompt: prompt, title: args["title"])
         },
         AgentTool(id: "caption", title: "生成文案",
                   keywords: ["文案", "标题", "脚本", "写一条"]) { _, _, prompt, args in
@@ -169,10 +180,91 @@ enum AgentToolRegistry {
             let followingText = douyin.followingCount.map { "\($0) 人" } ?? "未知（未同步到总数）"
             let fansText = douyin.fansCount.map { "\($0) 人" } ?? "未知（未同步到总数）"
             return ToolOutcome(
-                text: "已同步：关注 \(followingText)，粉丝 \(fansText)（最近同步数据）。关注/粉丝明细列表需对应 scope 审核通过后才能拉取。",
+                text: "已同步：关注 \(followingText)，粉丝 \(fansText)。关注/粉丝明细列表需对应 scope 审核通过后才能拉取。\n\(sourceLine(douyin))",
                 status: .succeeded)
+        },
+        AgentTool(id: "syncDouyin", title: "同步抖音数据",
+                  keywords: ["同步抖音", "同步账号", "同步作品", "刷新抖音", "同步数据"]) { store, douyin, _, _ in
+            guard douyin.isLoggedIn else {
+                return ToolOutcome(
+                    text: "暂无数据：尚未登录抖音，无法同步。请先在「我的」用官方 OAuth 授权（需先在设置里配置开放平台凭证）；我不会用示例数据冒充同步结果。",
+                    status: .noData)
+            }
+            let result = await douyin.syncAll()
+            let applied = store.applyDouyinSync(result,
+                                                currentOpenID: douyin.openID)
+            douyin.consumeSyncResult(id: result.id)
+            var text = result.summaryText
+            text += applied
+                ? "作品已更新到首页「授权作品」频道。"
+                : "作品未更新（同步失败时保留旧作品，不清空）。"
+            let status: AgentTaskRecord.Status
+            if result.coreSucceeded {
+                status = .succeeded
+            } else if result.anySucceeded {
+                status = .degraded
+            } else {
+                status = .failed
+            }
+            return ToolOutcome(text: text, status: status,
+                               errorMessage: result.errors.isEmpty
+                                   ? nil : result.errors.joined(separator: "；"))
+        },
+        AgentTool(id: "accountStatus", title: "账号授权状态",
+                  keywords: ["账号状态", "登录状态", "授权状态", "授权到期", "授权范围", "几个账号"]) { _, douyin, _, _ in
+            accountStatusOutcome(douyin: douyin)
         }
     ]
+
+    /// Source + last-sync line attached to real authorized-data results.
+    @MainActor
+    static func sourceLine(_ douyin: DouyinManager) -> String {
+        if let sync = douyin.lastSync {
+            return "来源：抖音官方授权同步 · 最后同步：\(Format.date(sync))（缓存，非实时）"
+        }
+        return "来源：抖音官方授权同步 · 尚未同步（暂无同步时间）"
+    }
+
+    /// works limit argument: default 10, clamped to 1...50.
+    static func worksLimit(_ args: [String: String]) -> Int {
+        guard let raw = args["limit"], let value = Int(raw) else { return 10 }
+        return min(max(value, 1), 50)
+    }
+
+    @MainActor
+    static func accountStatusOutcome(douyin: DouyinManager) -> ToolOutcome {
+        if !douyin.isConfigured && !douyin.isLoggedIn {
+            return ToolOutcome(
+                text: "尚未配置开放平台凭证（client_key + client_secret 或服务端交换地址），暂时无法登录抖音。请到「设置 → 抖音授权」按指引申请并在本机配置；轻抖不提供 Cookie/密码代登录。暂无授权数据。",
+                status: .noData)
+        }
+        var lines = ["登录状态：\(douyin.loginState.label)"]
+        if douyin.isLoggedIn {
+            lines.append("当前账号：\(douyin.profile?.nickname ?? "已授权（资料待同步）")")
+            lines.append(douyin.maskedAuthorizationIDLabel)
+            lines.append("授权范围：\(douyin.authorizedScopes.isEmpty ? "接口未返回（未知）" : douyin.authorizedScopes)")
+            if let expiry = douyin.tokenExpiryDate {
+                lines.append("授权到期：\(Format.date(expiry))")
+            }
+            lines.append(sourceLine(douyin))
+        }
+        if !douyin.accounts.isEmpty {
+            let names = douyin.accounts.map {
+                "\($0.displayName)（\($0.maskedAuthorizationID)"
+                + ($0.isCurrent ? "，当前" : ($0.isAuthorized ? "" : "，需重新授权")) + "）"
+            }
+            lines.append("本机账号 \(douyin.accounts.count) 个：\(names.joined(separator: "、"))")
+        }
+        if douyin.needsReauthorization {
+            lines.append("授权已失效，请在「我的」点重新授权；失效账号的旧资料已清除展示，不会继续冒充已登录。")
+            return ToolOutcome(text: lines.joined(separator: "\n"), status: .degraded)
+        }
+        if !douyin.isLoggedIn {
+            lines.append("暂无授权数据：登录后这里会显示真实账号状态。")
+            return ToolOutcome(text: lines.joined(separator: "\n"), status: .noData)
+        }
+        return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
+    }
 
     /// Keyword intent routing: returns matched tools in registry order.
     @MainActor
@@ -189,7 +281,7 @@ enum AgentToolRegistry {
     }
 
     @MainActor
-    static func analyzeWorks(store: AppStore) -> ToolOutcome {
+    static func analyzeWorks(store: AppStore, douyin: DouyinManager? = nil) -> ToolOutcome {
         let works = store.videos.filter { $0.source == .douyin }
         guard !works.isEmpty else {
             let locals = store.videos.filter { $0.source == .local }
@@ -225,11 +317,26 @@ enum AgentToolRegistry {
                 + (recentAvg >= olderAvg ? "趋势向上。" : "趋势向下，建议复盘选题与开头 3 秒。"))
         }
         lines.append("注：以上为官方接口返回的离线统计（限 30 天内作品），非实时数据。")
+        if let douyin { lines.append(sourceLine(douyin)) }
         return ToolOutcome(text: lines.joined(separator: "\n"), status: .succeeded)
     }
 
     @MainActor
-    static func summarize(store: AppStore, prompt: String) -> ToolOutcome {
+    static func summarize(store: AppStore, prompt: String,
+                          title: String? = nil) -> ToolOutcome {
+        // An explicit title argument must really match; no match is
+        // noData, never a silent summary of some other video.
+        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            guard let match = store.videos.first(where: {
+                $0.title.localizedCaseInsensitiveContains(title)
+            }) else {
+                return ToolOutcome(
+                    text: "暂无数据：本地库与已同步授权作品中没有标题包含「\(title)」的视频，我不会拿别的视频冒充总结。",
+                    status: .noData)
+            }
+            return summarizeVideo(match)
+        }
         // Pick the video whose title appears in the prompt, else the most
         // recent real (non-demo) video, else a demo sample — which is then
         // explicitly labelled 示例 and classified degraded.
@@ -238,9 +345,14 @@ enum AgentToolRegistry {
             ?? store.videos.first(where: { $0.isDemo })
         guard let v = target else {
             return ToolOutcome(
-                text: "还没有可总结的视频。先导入本地视频或同步抖音作品，再让我蒸馏；我会基于标题、文案、标签与元数据做结构化总结，不会编造画面内容。",
+                text: "暂无数据：还没有可总结的视频。先导入本地视频或同步抖音作品，再让我蒸馏；我会基于标题、文案、标签与元数据做结构化总结，不会编造画面内容。",
                 status: .noData)
         }
+        return summarizeVideo(v)
+    }
+
+    @MainActor
+    static func summarizeVideo(_ v: VideoItem) -> ToolOutcome {
         var lines = [v.isDemo
             ? "【示例】《\(v.title)》结构化总结（这是内置示例测试流，不是你的真实视频；基于元数据，非画面识别）："
             : "《\(v.title)》结构化总结（基于元数据，非画面识别）："]
@@ -303,6 +415,12 @@ extension AgentToolRegistry {
         case "publishDraft":
             return ("创建发布草稿（写操作，需用户确认；官方发布需 video.create.bind 审核）。",
                     "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\",\"description\":\"作品标题\"}},\"required\":[\"title\"]}")
+        case "syncDouyin":
+            return ("立即通过官方 OAuth 接口同步当前抖音账号的资料、作品与关注/粉丝总数，并把作品更新到本地库。同步失败保留旧作品；未登录返回暂无数据。",
+                    "{\"type\":\"object\",\"properties\":{}}")
+        case "accountStatus":
+            return ("读取抖音授权状态：登录状态、脱敏授权 ID（非抖音号）、授权范围、到期时间、最后同步与本机账号列表。未配置凭证/未登录如实说明。",
+                    "{\"type\":\"object\",\"properties\":{}}")
         case "following":
             return ("读取已同步的关注/粉丝数量（无总数时为未知，不编造名单）。",
                     "{\"type\":\"object\",\"properties\":{}}")

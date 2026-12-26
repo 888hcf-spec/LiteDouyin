@@ -221,8 +221,12 @@ struct SidebarView: View {
                         .font(.caption)
                         .foregroundStyle(douyin.loginState == .loggedIn
                                          ? LDTheme.success : LDTheme.warning)
-                    Text("关注 \(douyin.followingCount.map(String.init) ?? "未知") · 粉丝 \(douyin.fansCount.map(String.init) ?? "未知")")
+                    Text("关注 \(douyin.followingCount.map(String.init) ?? "—") · 粉丝 \(douyin.fansCount.map(String.init) ?? "—")（官方同步）")
                         .font(.caption).foregroundStyle(LDTheme.textSecondary)
+                    if douyin.isLoggedIn {
+                        Text(douyin.maskedAuthorizationIDLabel)
+                            .font(.caption2).foregroundStyle(LDTheme.textTertiary)
+                    }
                 }
                 Spacer()
                 Image(systemName: "chevron.right")

@@ -12,13 +12,24 @@ import UIKit
 ///
 /// The developer must register an app on open.douyin.com and pass capability
 /// review for each scope. Tokens live in Keychain only. No cookies, no
-/// scraping, no bypassing platform security — ever.
+/// password/SMS proxy login, no scraping, no simulated client, no bypassing
+/// platform security — ever. There is no official recommendation-feed API;
+/// the feed only shows authorized works / local / direct-link / sample
+/// sources, each labelled.
 ///
 /// Security notes (see docs/SECURITY.md): a client_secret embedded in an
 /// iOS app can be extracted, so Keychain is not a vault for it. Production
 /// should use the optional server-side token exchange (serverExchangeURL):
 /// the app sends the code to your own server, which holds the secret and
 /// talks to Douyin. Direct mode is for personal-developer self-use only.
+///
+/// Multi-account (v1.4.0): every authorized account's tokens live in their
+/// own Keychain namespace (`douyin.account.<open_id>.*`), with an account
+/// index + current-account pointer. The pre-v1.4.0 single slot
+/// (`douyin.accessToken` etc.) is migrated on first launch. lastSync and
+/// following/fans counts are stored per open_id, so accounts never see each
+/// other's numbers. Local library data is isolated separately by AppStore
+/// namespace (the open_id).
 
 // MARK: - Login state machine
 
@@ -47,6 +58,10 @@ enum DouyinLoginState: Equatable {
         case .loggedOut, .invalidated: return false
         }
     }
+    var needsReauthorization: Bool {
+        if case .invalidated = self { return true }
+        return false
+    }
 }
 
 struct DouyinAPIError: Error, LocalizedError {
@@ -60,6 +75,70 @@ struct DouyinAPIError: Error, LocalizedError {
         [10008, 2190008, 28001003, 28001008].contains(code)
             || message.contains("invalid_grant")
             || message.contains("access_token")
+    }
+}
+
+// MARK: - Structured sync result
+
+/// Outcome of one syncAll(), section by section. Callers must apply works
+/// only when `videosSucceeded` is true — a failed works fetch keeps the
+/// previously synced library instead of clearing it. `syncedAt` is set
+/// only when the core sections (profile + works) both succeeded, and
+/// DouyinManager.lastSync follows the same rule.
+struct DouyinSyncResult: Identifiable {
+    var id: UUID = UUID()
+    /// Account this result belongs to (snapshot taken at sync start).
+    var accountID: String = ""
+    var profileSucceeded = false
+    var profileError: String? = nil
+    var videos: [VideoItem] = []
+    var videosSucceeded = false
+    var videosError: String? = nil
+    var followingSucceeded = false
+    var followingError: String? = nil
+    /// Total only when the API returned one; nil = unknown, never a page count.
+    var followingCount: Int? = nil
+    var fansSucceeded = false
+    var fansError: String? = nil
+    var fansCount: Int? = nil
+    /// Set only on core success (profile + works).
+    var syncedAt: Date? = nil
+
+    var coreSucceeded: Bool { profileSucceeded && videosSucceeded }
+    var anySucceeded: Bool {
+        profileSucceeded || videosSucceeded || followingSucceeded || fansSucceeded
+    }
+    var allSucceeded: Bool {
+        coreSucceeded && followingSucceeded && fansSucceeded
+    }
+    var errors: [String] {
+        [profileError, videosError, followingError, fansError].compactMap { $0 }
+    }
+    /// One-line truthful summary for UI / Agent.
+    var summaryText: String {
+        if accountID.isEmpty && !anySucceeded {
+            return "暂无数据：未登录或无可用授权，未同步到任何内容。"
+        }
+        var parts: [String] = []
+        parts.append(profileSucceeded ? "资料已同步" : "资料同步失败")
+        parts.append(videosSucceeded ? "作品 \(videos.count) 条已同步"
+                                     : "作品同步失败（已保留旧作品）")
+        parts.append(followingSucceeded
+            ? "关注 \(followingCount.map(String.init) ?? "未知（接口未返回总数）")"
+            : "关注同步失败")
+        parts.append(fansSucceeded
+            ? "粉丝 \(fansCount.map(String.init) ?? "未知（接口未返回总数）")"
+            : "粉丝同步失败")
+        var text = parts.joined(separator: "；") + "。"
+        if let syncedAt {
+            text += "最后同步：\(Format.date(syncedAt))（官方授权数据，非实时）。"
+        } else {
+            text += "本次未完整同步，最后同步时间未更新。"
+        }
+        if !errors.isEmpty {
+            text += "错误：" + errors.joined(separator: "；")
+        }
+        return text
     }
 }
 
@@ -196,7 +275,20 @@ final class DouyinManager: NSObject, ObservableObject {
     @Published var isSyncing = false
     @Published var followingCount: Int?
     @Published var fansCount: Int?
+    /// Scopes the platform actually granted for the current account
+    /// (persisted per account; empty = unknown / not returned).
     @Published var authorizedScopes: String = ""
+    @Published var tokenExpiryDate: Date?
+    @Published var refreshExpiryDate: Date?
+    /// All known accounts (index order), for switchers. No tokens inside.
+    @Published var accounts: [DouyinAccountSummary] = []
+    /// Current account open_id; empty when logged out / invalidated.
+    @Published private(set) var currentAccountID: String = ""
+    /// Latest sync result awaiting application into AppStore. RootView
+    /// observes this after login / open_id change and applies it into the
+    /// matching namespace, then consumes it. Manual-sync callers may apply
+    /// and consume it themselves; application is idempotent.
+    @Published var pendingSyncResult: DouyinSyncResult?
 
     // Config (persisted in Keychain)
     @Published var clientKey: String = ""
@@ -210,12 +302,20 @@ final class DouyinManager: NSObject, ObservableObject {
     /// True only when tokens exist AND the state machine says usable.
     /// Never inferred from Keychain presence alone.
     var isLoggedIn: Bool { loginState.isUsable }
-    var openID: String { secrets.get(Keys.openID) ?? "" }
+    var needsReauthorization: Bool { loginState.needsReauthorization }
+    /// Current open_id, or "" when no account is active. Cleared on
+    /// logout/invalidation so stale identity is never displayed.
+    var openID: String { currentAccountID }
+    var maskedAuthorizationIDLabel: String {
+        DouyinProfile.maskedAuthorizationIDLabel(currentAccountID)
+    }
 
     private let secrets: SecretStore
     private let transport: DouyinTransport
     private var authSession: ASWebAuthenticationSession?
     private var pendingState: String?
+    /// Account index (open_ids) mirrored from Keychain.
+    private var accountIDs: [String] = []
 
     private enum Keys {
         static let clientKey = "douyin.clientKey"
@@ -223,12 +323,37 @@ final class DouyinManager: NSObject, ObservableObject {
         static let redirectURI = "douyin.redirectURI"
         static let scopes = "douyin.scopes"
         static let serverExchangeURL = "douyin.serverExchangeURL"
-        static let accessToken = "douyin.accessToken"
-        static let refreshToken = "douyin.refreshToken"
-        static let openID = "douyin.openID"
-        static let tokenExpiry = "douyin.tokenExpiry"
-        static let refreshExpiry = "douyin.refreshExpiry"
         static let pendingState = "douyin.pendingState"
+        // Multi-account index / pointer.
+        static let accountIndex = "douyin.accounts.index"
+        static let currentAccount = "douyin.accounts.current"
+        // Pre-v1.4.0 single slot (migration source; also the storage for a
+        // legacy token whose open_id was never recorded).
+        static let legacyAccessToken = "douyin.accessToken"
+        static let legacyRefreshToken = "douyin.refreshToken"
+        static let legacyOpenID = "douyin.openID"
+        static let legacyTokenExpiry = "douyin.tokenExpiry"
+        static let legacyRefreshExpiry = "douyin.refreshExpiry"
+
+        static func accessToken(_ accountID: String) -> String {
+            accountID.isEmpty ? legacyAccessToken
+                              : "douyin.account.\(accountID).accessToken"
+        }
+        static func refreshToken(_ accountID: String) -> String {
+            accountID.isEmpty ? legacyRefreshToken
+                              : "douyin.account.\(accountID).refreshToken"
+        }
+        static func tokenExpiry(_ accountID: String) -> String {
+            accountID.isEmpty ? legacyTokenExpiry
+                              : "douyin.account.\(accountID).tokenExpiry"
+        }
+        static func refreshExpiry(_ accountID: String) -> String {
+            accountID.isEmpty ? legacyRefreshExpiry
+                              : "douyin.account.\(accountID).refreshExpiry"
+        }
+        static func authorizedScopes(_ accountID: String) -> String {
+            "douyin.account.\(accountID).authorizedScopes"
+        }
     }
 
     init(secrets: SecretStore = KeychainStore.shared,
@@ -242,25 +367,156 @@ final class DouyinManager: NSObject, ObservableObject {
         scopes = secrets.get(Keys.scopes) ?? "user_info,video.list,following.list,fans.list"
         serverExchangeURL = secrets.get(Keys.serverExchangeURL) ?? ""
         pendingState = secrets.get(Keys.pendingState)
-        loginState = initialLoginState()
-        if !openID.isEmpty,
-           let data = UserDefaults.standard.data(forKey: profileCacheKey),
-           let cached = try? JSONDecoder().decode(DouyinProfile.self, from: data) {
-            profile = cached
+        migrateLegacyAccountIfNeeded()
+        accountIDs = loadAccountIndex()
+        currentAccountID = secrets.get(Keys.currentAccount) ?? ""
+        if !currentAccountID.isEmpty && !accountIDs.contains(currentAccountID) {
+            // Pointer to an account no longer in the index: do not trust it.
+            currentAccountID = ""
+            secrets.delete(Keys.currentAccount)
         }
-        if let ts = UserDefaults.standard.object(forKey: "douyin.lastSync") as? Date {
-            lastSync = ts
+        loginState = initialLoginState()
+        if loginState.isUsable && !currentAccountID.isEmpty {
+            loadAccountDisplayState(accountID: currentAccountID)
+        } else if !loginState.isUsable {
+            // Invalidated/logged-out at launch: no stale profile, counts,
+            // scopes or expiry may be displayed for the old account.
+            clearDisplayState()
+            if loginState.needsReauthorization {
+                // Keep the index entry (for re-authorize / clear), drop the
+                // active pointer so openID reads empty until re-login.
+                currentAccountID = ""
+                secrets.delete(Keys.currentAccount)
+            }
+        }
+        refreshAccountSummaries()
+    }
+
+    // MARK: Account storage helpers
+
+    private func loadAccountIndex() -> [String] {
+        guard let raw = secrets.get(Keys.accountIndex),
+              let data = raw.data(using: .utf8),
+              let ids = try? JSONDecoder().decode([String].self, from: data)
+        else { return [] }
+        return ids.filter { !$0.isEmpty }
+    }
+
+    @discardableResult
+    private func persistAccountIndex() -> Bool {
+        guard let data = try? JSONEncoder().encode(accountIDs),
+              let raw = String(data: data, encoding: .utf8) else { return false }
+        return secrets.set(raw, for: Keys.accountIndex)
+    }
+
+    /// Move the pre-v1.4.0 single slot into the per-account namespace.
+    /// Runs only when no index exists yet and a legacy open_id is known;
+    /// a legacy token without open_id stays in the legacy slot (accountID
+    /// "") until a refresh/exchange reveals the open_id.
+    private func migrateLegacyAccountIfNeeded() {
+        guard secrets.get(Keys.accountIndex) == nil,
+              let legacyID = secrets.get(Keys.legacyOpenID), !legacyID.isEmpty,
+              secrets.get(Keys.legacyAccessToken) != nil else { return }
+        let pairs: [(String, String)] = [
+            (Keys.legacyAccessToken, Keys.accessToken(legacyID)),
+            (Keys.legacyRefreshToken, Keys.refreshToken(legacyID)),
+            (Keys.legacyTokenExpiry, Keys.tokenExpiry(legacyID)),
+            (Keys.legacyRefreshExpiry, Keys.refreshExpiry(legacyID))
+        ]
+        for (from, to) in pairs {
+            if let value = secrets.get(from) {
+                guard secrets.set(value, for: to) else { return }
+            }
+        }
+        accountIDs = [legacyID]
+        guard persistAccountIndex(),
+              secrets.set(legacyID, for: Keys.currentAccount) else {
+            accountIDs = []
+            return
+        }
+        // Migration complete: remove the single slot.
+        for key in [Keys.legacyAccessToken, Keys.legacyRefreshToken,
+                    Keys.legacyOpenID, Keys.legacyTokenExpiry,
+                    Keys.legacyRefreshExpiry] {
+            secrets.delete(key)
+        }
+        // Per-account lastSync inherits the old global value once.
+        if let ts = UserDefaults.standard.object(forKey: "douyin.lastSync") as? Date,
+           UserDefaults.standard.object(forKey: lastSyncKey(legacyID)) == nil {
+            UserDefaults.standard.set(ts, forKey: lastSyncKey(legacyID))
         }
     }
 
-    private var profileCacheKey: String { "douyin.profile.cache.\(openID)" }
+    private func profileCacheKey(_ accountID: String) -> String {
+        "douyin.profile.cache.\(accountID)"
+    }
+    private func lastSyncKey(_ accountID: String) -> String {
+        "douyin.lastSync.\(accountID)"
+    }
+    private func countKey(_ accountID: String, _ kind: String) -> String {
+        "douyin.counts.\(accountID).\(kind)"
+    }
+
+    private func cachedProfile(_ accountID: String) -> DouyinProfile? {
+        guard !accountID.isEmpty,
+              let data = UserDefaults.standard.data(forKey: profileCacheKey(accountID)),
+              let cached = try? JSONDecoder().decode(DouyinProfile.self, from: data)
+        else { return nil }
+        return cached
+    }
+
+    /// Load profile/counts/scopes/expiry/lastSync for an active account.
+    private func loadAccountDisplayState(accountID: String) {
+        profile = cachedProfile(accountID)
+        followingCount = UserDefaults.standard.object(
+            forKey: countKey(accountID, "following")) as? Int
+        fansCount = UserDefaults.standard.object(
+            forKey: countKey(accountID, "fans")) as? Int
+        authorizedScopes = secrets.get(Keys.authorizedScopes(accountID)) ?? ""
+        tokenExpiryDate = expiryDate(Keys.tokenExpiry(accountID))
+        refreshExpiryDate = expiryDate(Keys.refreshExpiry(accountID))
+        lastSync = UserDefaults.standard.object(forKey: lastSyncKey(accountID)) as? Date
+    }
+
+    /// Clear every in-memory trace of the previous account's display data.
+    private func clearDisplayState() {
+        profile = nil
+        followingCount = nil
+        fansCount = nil
+        authorizedScopes = ""
+        tokenExpiryDate = nil
+        refreshExpiryDate = nil
+        lastSync = nil
+    }
+
+    private func expiryDate(_ key: String) -> Date? {
+        guard let raw = secrets.get(key), let ts = Double(raw) else { return nil }
+        return Date(timeIntervalSince1970: ts)
+    }
+
+    func refreshAccountSummaries() {
+        accounts = accountIDs.map { id in
+            let cached = cachedProfile(id)
+            return DouyinAccountSummary(
+                openID: id,
+                nickname: cached?.nickname ?? "",
+                avatarURL: cached?.avatarURL ?? "",
+                isCurrent: id == currentAccountID && loginState.isUsable,
+                isAuthorized: secrets.get(Keys.accessToken(id)) != nil,
+                lastSync: UserDefaults.standard.object(
+                    forKey: lastSyncKey(id)) as? Date)
+        }
+    }
 
     private func initialLoginState() -> DouyinLoginState {
-        guard secrets.get(Keys.accessToken) != nil else { return .loggedOut }
-        if tokenExpired {
-            return secrets.get(Keys.refreshToken) != nil
+        let accountID = currentAccountID
+        guard secrets.get(Keys.accessToken(accountID)) != nil else {
+            return .loggedOut
+        }
+        if tokenExpired(accountID: accountID) {
+            return secrets.get(Keys.refreshToken(accountID)) != nil
                 ? .expiredRefreshable
-                : .invalidated("登录已过期且无刷新凭证")
+                : .invalidated("登录已过期且无刷新凭证，请重新授权。")
         }
         return .loggedIn
     }
@@ -269,60 +525,131 @@ final class DouyinManager: NSObject, ObservableObject {
         !clientKey.isEmpty && (!clientSecret.isEmpty || !serverExchangeURL.isEmpty)
     }
 
-    var tokenExpired: Bool {
-        guard let raw = secrets.get(Keys.tokenExpiry),
-              let ts = Double(raw) else { return secrets.get(Keys.accessToken) != nil }
-        return Date().timeIntervalSince1970 > ts
+    func tokenExpired(accountID: String) -> Bool {
+        guard let expiry = expiryDate(Keys.tokenExpiry(accountID)) else {
+            return secrets.get(Keys.accessToken(accountID)) != nil
+        }
+        return Date() > expiry
     }
+    var tokenExpired: Bool { tokenExpired(accountID: currentAccountID) }
 
     @discardableResult
     func saveConfig() -> Bool {
-        let ok = secrets.set(clientKey, for: Keys.clientKey)
-            && secrets.set(clientSecret, for: Keys.clientSecret)
-            && secrets.set(redirectURI, for: Keys.redirectURI)
-            && secrets.set(scopes, for: Keys.scopes)
-            && secrets.set(serverExchangeURL, for: Keys.serverExchangeURL)
+        // Check every write; a partial config must not look saved.
+        var ok = true
+        ok = secrets.set(clientKey, for: Keys.clientKey) && ok
+        ok = secrets.set(clientSecret, for: Keys.clientSecret) && ok
+        ok = secrets.set(redirectURI, for: Keys.redirectURI) && ok
+        ok = secrets.set(scopes, for: Keys.scopes) && ok
+        ok = secrets.set(serverExchangeURL, for: Keys.serverExchangeURL) && ok
         if !ok { lastError = "保存授权配置失败：Keychain 写入被拒绝。" }
         return ok
     }
 
-    /// Log out. With clearAccountData, also drops the cached profile for
-    /// this open_id (the caller clears the AppStore namespace data).
+    // MARK: Logout / invalidation / switching
+
+    /// Log out the current account. Tokens are removed and all display
+    /// state cleared. With clearAccountData=false the account entry and its
+    /// local library namespace are kept (re-authorize later, data intact);
+    /// with true the entry, profile cache, counts and lastSync are removed
+    /// too (the caller clears the AppStore namespace). Other accounts stay
+    /// available for switching either way. This is a local logout only —
+    /// it does not claim server-side revocation.
     func logout(clearAccountData: Bool = false) {
-        let cacheKey = profileCacheKey
-        for key in [Keys.accessToken, Keys.refreshToken, Keys.openID,
-                    Keys.tokenExpiry, Keys.refreshExpiry, Keys.pendingState] {
-            secrets.delete(key)
-        }
-        pendingState = nil
+        let accountID = currentAccountID
+        clearTokens(accountID: accountID)
+        clearPendingState()
+        currentAccountID = ""
+        secrets.delete(Keys.currentAccount)
         profile = nil
         loginState = .loggedOut
-        followingCount = nil
-        fansCount = nil
-        authorizedScopes = ""
-        UserDefaults.standard.removeObject(forKey: cacheKey)
-        if clearAccountData {
-            UserDefaults.standard.removeObject(forKey: "douyin.lastSync")
-            lastSync = nil
+        clearDisplayState()
+        pendingSyncResult = nil
+        if clearAccountData && !accountID.isEmpty {
+            accountIDs.removeAll { $0 == accountID }
+            persistAccountIndex()
+            UserDefaults.standard.removeObject(forKey: profileCacheKey(accountID))
+            UserDefaults.standard.removeObject(forKey: lastSyncKey(accountID))
+            UserDefaults.standard.removeObject(forKey: countKey(accountID, "following"))
+            UserDefaults.standard.removeObject(forKey: countKey(accountID, "fans"))
+            secrets.delete(Keys.authorizedScopes(accountID))
+        }
+        refreshAccountSummaries()
+    }
+
+    private func clearTokens(accountID: String) {
+        for key in [Keys.accessToken(accountID), Keys.refreshToken(accountID),
+                    Keys.tokenExpiry(accountID), Keys.refreshExpiry(accountID)] {
+            secrets.delete(key)
+        }
+        if accountID.isEmpty {
+            secrets.delete(Keys.legacyOpenID)
         }
     }
 
-    private func invalidate(reason: String) {
-        let cacheKey = profileCacheKey
-        for key in [Keys.accessToken, Keys.refreshToken, Keys.tokenExpiry, Keys.refreshExpiry] {
-            secrets.delete(key)
+    /// Authorization is definitively invalid: drop tokens AND every piece
+    /// of in-memory display state (profile / openID / counts / scopes /
+    /// expiry / lastSync) so the old account is never still shown. The
+    /// index entry remains so the user can re-authorize or clear it.
+    private func invalidate(reason: String, accountID: String? = nil) {
+        let target = accountID ?? currentAccountID
+        clearTokens(accountID: target)
+        if target == currentAccountID {
+            currentAccountID = ""
+            secrets.delete(Keys.currentAccount)
+            clearDisplayState()
+            pendingSyncResult = nil
         }
         loginState = .invalidated(reason)
         lastError = reason
-        UserDefaults.standard.removeObject(forKey: cacheKey)
+        refreshAccountSummaries()
     }
+
+    /// Switch the active account. Only accounts with stored tokens can be
+    /// switched to; a logged-out/invalidated entry must re-authorize first.
+    /// Display state is replaced wholesale from the target account.
+    @discardableResult
+    func switchAccount(openID target: String) -> Bool {
+        guard accountIDs.contains(target) else {
+            lastError = "该账号不在本机账号列表中，请重新授权添加。"
+            return false
+        }
+        guard secrets.get(Keys.accessToken(target)) != nil else {
+            lastError = "该账号授权已失效或已退出，请重新授权后再切换。"
+            return false
+        }
+        guard secrets.set(target, for: Keys.currentAccount) else {
+            lastError = "切换账号失败：Keychain 写入被拒绝。"
+            return false
+        }
+        currentAccountID = target
+        clearDisplayState()
+        pendingSyncResult = nil
+        loginState = initialLoginState()
+        if loginState.isUsable {
+            loadAccountDisplayState(accountID: target)
+        } else {
+            clearDisplayState()
+        }
+        lastError = ""
+        refreshAccountSummaries()
+        return true
+    }
+
+    /// Add another account: same official OAuth flow; the resulting
+    /// open_id becomes a new index entry (or refreshes the existing one)
+    /// and the active account. Existing accounts are untouched.
+    func addAccount() { startAuthorization() }
+
+    /// Re-authorize (e.g. after invalidation): same official OAuth flow.
+    func reauthorize() { startAuthorization() }
 
     // MARK: - OAuth flow
 
     func startAuthorization() {
         saveConfig()
         guard isConfigured else {
-            lastError = "请先在「设置 → 抖音授权」填写开放平台 client_key，以及 client_secret 或服务端交换地址。"
+            lastError = "请先在「设置 → 抖音授权」填写开放平台 client_key，以及 client_secret 或服务端交换地址。未配置凭证时无法登录，轻抖不会用 Cookie 或代登录绕过。"
             return
         }
         let state = DouyinOAuth.makeState()
@@ -345,13 +672,20 @@ final class DouyinManager: NSObject, ObservableObject {
                     let nsError = error as NSError
                     if nsError.domain == ASWebAuthenticationSessionErrorDomain,
                        nsError.code == ASWebAuthenticationSessionError.canceledLogin.rawValue {
+                        // User cancelled: the pending state must not linger
+                        // and be reusable by a later stray callback.
+                        self.clearPendingState()
                         self.lastError = "你已取消抖音授权，未登录。"
                     } else {
+                        // Keep pendingState: with an https redirect the
+                        // session cannot capture the callback, and the
+                        // manual code+state path still needs to verify it.
                         self.lastError = "授权未完成：\(error.localizedDescription)。若回调地址是 https，请把回调中的 code 与 state 一起粘贴到设置页手动换取。"
                     }
                     return
                 }
                 guard let callbackURL else {
+                    self.clearPendingState()
                     self.lastError = "授权回调为空，请重试。"
                     return
                 }
@@ -380,23 +714,29 @@ final class DouyinManager: NSObject, ObservableObject {
     /// Manual code entry (https callback). When a pending authorization
     /// exists, the pasted state must match it; without one, the code format
     /// is checked and the UI warns this path cannot verify state.
-    func exchangeManualCode(_ code: String, state: String) async {
+    @discardableResult
+    func exchangeManualCode(_ code: String, state: String) async -> DouyinSyncResult? {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard DouyinOAuth.isPlausibleCode(trimmed) else {
             lastError = "code 格式不正确，请粘贴回调地址中完整的 code 参数。"
-            return
+            return nil
         }
         if let pending = pendingState {
             guard state.trimmingCharacters(in: .whitespaces) == pending else {
                 lastError = "state 与本次授权请求不匹配，已拒绝换取 Token。请粘贴回调中的 state，或重新发起授权。"
-                return
+                return nil
             }
             clearPendingState()
         }
-        await exchangeCode(trimmed)
+        return await exchangeCode(trimmed)
     }
 
-    func exchangeCode(_ code: String) async {
+    /// Exchange an authorization code, store tokens under the returned
+    /// open_id, make it the active account, then sync. The sync result is
+    /// published as pendingSyncResult (RootView applies it into the store)
+    /// and also returned — it is never discarded.
+    @discardableResult
+    func exchangeCode(_ code: String) async -> DouyinSyncResult? {
         saveConfig()
         do {
             let json: [String: Any]
@@ -408,12 +748,15 @@ final class DouyinManager: NSObject, ObservableObject {
                     fields: ["client_key": clientKey, "client_secret": clientSecret,
                              "code": code, "grant_type": "authorization_code"])
             }
-            try storeTokens(from: json)
+            let accountID = try storeTokens(from: json, makeCurrent: true)
             loginState = .loggedIn
             lastError = ""
-            _ = await syncAll()
+            loadAccountDisplayState(accountID: accountID)
+            refreshAccountSummaries()
+            return await syncAll()
         } catch {
             lastError = "换取 token 失败：\(error.localizedDescription)"
+            return nil
         }
     }
 
@@ -437,16 +780,20 @@ final class DouyinManager: NSObject, ObservableObject {
     /// style failures clear tokens and mark the login invalidated.
     @discardableResult
     func refreshTokenIfNeeded() async -> Bool {
-        guard secrets.get(Keys.accessToken) != nil else {
-            loginState = .loggedOut
+        let accountID = currentAccountID
+        guard secrets.get(Keys.accessToken(accountID)) != nil else {
+            if accountID == currentAccountID { loginState = .loggedOut }
             return false
         }
-        guard tokenExpired else {
-            if loginState == .expiredRefreshable { loginState = .loggedIn }
+        guard tokenExpired(accountID: accountID) else {
+            if accountID == currentAccountID, loginState == .expiredRefreshable {
+                loginState = .loggedIn
+            }
             return true
         }
-        guard let refresh = secrets.get(Keys.refreshToken) else {
-            invalidate(reason: "登录已过期且无刷新凭证，请重新授权。")
+        guard let refresh = secrets.get(Keys.refreshToken(accountID)) else {
+            invalidate(reason: "登录已过期且无刷新凭证，请重新授权。",
+                       accountID: accountID)
             return false
         }
         do {
@@ -459,15 +806,35 @@ final class DouyinManager: NSObject, ObservableObject {
                     fields: ["client_key": clientKey, "grant_type": "refresh_token",
                              "refresh_token": refresh])
             }
-            try storeTokens(from: json)
-            loginState = .loggedIn
+            // Bind to the account snapshot: a refresh response for another
+            // open_id must not overwrite a different account, and a switch
+            // mid-refresh must not resurrect the old account as current.
+            let storedID = try storeTokens(from: json,
+                                           expectedAccountID: accountID,
+                                           makeCurrent: false)
+            // Legacy slot just revealed its open_id: adopt it as current.
+            if accountID.isEmpty && currentAccountID.isEmpty && !storedID.isEmpty {
+                currentAccountID = storedID
+                secrets.set(storedID, for: Keys.currentAccount)
+                loadAccountDisplayState(accountID: storedID)
+            }
+            if storedID == currentAccountID {
+                loginState = .loggedIn
+                tokenExpiryDate = expiryDate(Keys.tokenExpiry(storedID))
+                refreshExpiryDate = expiryDate(Keys.refreshExpiry(storedID))
+                authorizedScopes = secrets.get(Keys.authorizedScopes(storedID)) ?? ""
+                refreshAccountSummaries()
+            }
             return true
         } catch let error as DouyinAPIError where error.isNetwork {
-            loginState = .unverifiedNetwork(error.message)
-            lastError = "网络异常，登录状态待验证，凭证已保留。"
+            if accountID == currentAccountID {
+                loginState = .unverifiedNetwork(error.message)
+                lastError = "网络异常，登录状态待验证，凭证已保留。"
+            }
             return false
         } catch {
-            invalidate(reason: "登录已过期且刷新失败（\(error.localizedDescription)），请重新授权。")
+            invalidate(reason: "登录已过期且刷新失败（\(error.localizedDescription)），请重新授权。",
+                       accountID: accountID)
             return false
         }
     }
@@ -486,57 +853,141 @@ final class DouyinManager: NSObject, ObservableObject {
         return try await perform(request)
     }
 
-    private func storeTokens(from json: [String: Any]) throws {
+    /// Persist a token response under its open_id namespace. Every write is
+    /// checked; on any failure the previous values are restored and an
+    /// error is thrown, so a half-written login never looks successful.
+    /// Returns the account open_id.
+    @discardableResult
+    private func storeTokens(from json: [String: Any],
+                             expectedAccountID: String? = nil,
+                             makeCurrent: Bool) throws -> String {
         let data = (json["data"] as? [String: Any]) ?? json
         guard let token = data["access_token"] as? String, !token.isEmpty else {
             let msg = (data["description"] as? String) ?? (json["message"] as? String) ?? "接口未返回 access_token"
             throw DouyinAPIError(code: -1, message: msg)
         }
-        guard secrets.set(token, for: Keys.accessToken) else {
-            throw DouyinAPIError(code: -21, message: "Token 保存失败：Keychain 写入被拒绝。")
+        let returnedID = (data["open_id"] as? String) ?? ""
+        let accountID: String
+        if let expectedAccountID {
+            if !returnedID.isEmpty && !expectedAccountID.isEmpty
+                && returnedID != expectedAccountID {
+                throw DouyinAPIError(
+                    code: -22,
+                    message: "刷新返回的账号与当前账号不一致，已拒绝写入，请重新授权。")
+            }
+            accountID = expectedAccountID.isEmpty ? returnedID : expectedAccountID
+        } else {
+            accountID = returnedID
         }
+        guard !accountID.isEmpty else {
+            throw DouyinAPIError(
+                code: -23,
+                message: "接口未返回 open_id，无法确定授权账号，已拒绝保存 Token。")
+        }
+
+        var writes: [(key: String, value: String)] = [
+            (Keys.accessToken(accountID), token)
+        ]
         // Refresh-token rotation: replace when the response carries a new one.
         if let refresh = data["refresh_token"] as? String, !refresh.isEmpty {
-            secrets.set(refresh, for: Keys.refreshToken)
-        }
-        if let openID = data["open_id"] as? String, !openID.isEmpty {
-            secrets.set(openID, for: Keys.openID)
+            writes.append((Keys.refreshToken(accountID), refresh))
         }
         if let expires = (data["expires_in"] as? NSNumber)?.doubleValue {
-            secrets.set(String(Date().timeIntervalSince1970 + expires), for: Keys.tokenExpiry)
+            writes.append((Keys.tokenExpiry(accountID),
+                           String(Date().timeIntervalSince1970 + expires)))
         }
         if let refreshExpires = (data["refresh_expires_in"] as? NSNumber)?.doubleValue {
-            secrets.set(String(Date().timeIntervalSince1970 + refreshExpires),
-                        for: Keys.refreshExpiry)
+            writes.append((Keys.refreshExpiry(accountID),
+                           String(Date().timeIntervalSince1970 + refreshExpires)))
         }
-        if let scope = data["scope"] as? String { authorizedScopes = scope }
+        if let scope = data["scope"] as? String, !scope.isEmpty {
+            writes.append((Keys.authorizedScopes(accountID), scope))
+        }
+        let isNewAccount = !accountIDs.contains(accountID)
+        var newIndex = accountIDs
+        if isNewAccount { newIndex.append(accountID) }
+        if let indexData = try? JSONEncoder().encode(newIndex),
+           let indexRaw = String(data: indexData, encoding: .utf8) {
+            writes.append((Keys.accountIndex, indexRaw))
+        }
+        if makeCurrent {
+            writes.append((Keys.currentAccount, accountID))
+        }
+
+        // Snapshot previous values for rollback.
+        let previous: [(key: String, value: String?)] = writes.map {
+            ($0.key, secrets.get($0.key))
+        }
+        for write in writes {
+            if !secrets.set(write.value, for: write.key) {
+                for entry in previous {
+                    if let old = entry.value {
+                        secrets.set(old, for: entry.key)
+                    } else {
+                        secrets.delete(entry.key)
+                    }
+                }
+                throw DouyinAPIError(
+                    code: -21,
+                    message: "Token 保存失败：Keychain 写入被拒绝，已回滚，未登录。")
+            }
+        }
+        accountIDs = newIndex
+        if makeCurrent { currentAccountID = accountID }
+        // A legacy token that just revealed its open_id leaves the old slot.
+        if expectedAccountID == "" {
+            clearTokens(accountID: "")
+        }
+        return accountID
     }
 
     // MARK: - Data sync
 
-    /// Returns synced own videos (empty when not logged in / no permission).
-    func syncAll() async -> [VideoItem] {
-        guard isLoggedIn else { return [] }
+    /// Sync profile, own works and following/fans totals for the current
+    /// account. The result is structured per section: a failed works fetch
+    /// reports videosSucceeded=false so callers keep the old library, and
+    /// lastSync moves only on core (profile + works) success. The result
+    /// is published as pendingSyncResult for RootView to apply, and also
+    /// returned. Requests bind to the account snapshot taken here; if the
+    /// user switches/logs out mid-sync, stale display state is not
+    /// published and callers must not apply the result to another account.
+    @discardableResult
+    func syncAll() async -> DouyinSyncResult {
+        var result = DouyinSyncResult(accountID: currentAccountID)
+        guard isLoggedIn, !currentAccountID.isEmpty else {
+            result.profileError = "资料：暂无数据（未登录）"
+            result.videosError = "作品：暂无数据（未登录）"
+            lastError = "尚未登录抖音，暂无数据可同步。请先用官方 OAuth 授权。"
+            pendingSyncResult = result
+            return result
+        }
+        let accountID = currentAccountID
+        result.accountID = accountID
         isSyncing = true
         defer { isSyncing = false }
         guard await refreshTokenIfNeeded(),
-              let token = secrets.get(Keys.accessToken),
-              !openID.isEmpty else {
-            if lastError.isEmpty { lastError = "未找到登录凭证，请重新授权。" }
-            return []
+              accountID == currentAccountID,
+              let token = secrets.get(Keys.accessToken(accountID)) else {
+            let reason = lastError.isEmpty
+                ? "未找到登录凭证，请重新授权。" : lastError
+            result.profileError = "资料：\(reason)"
+            result.videosError = "作品：\(reason)"
+            result.followingError = "关注：\(reason)"
+            result.fansError = "粉丝：\(reason)"
+            pendingSyncResult = result
+            return result
         }
-        var errors: [String] = []
 
         // Profile. Official userinfo takes open_id (+ access_token) as query
         // and also accepts the access-token header; send both.
         do {
             let json = try await getJSON(
                 url: "https://open.douyin.com/oauth/userinfo/",
-                query: ["access_token": token, "open_id": openID],
+                query: ["access_token": token, "open_id": accountID],
                 accessToken: token)
             let data = (json["data"] as? [String: Any]) ?? [:]
             var p = DouyinProfile()
-            p.openID = openID
+            p.openID = accountID
             p.nickname = Self.string(data, ["nickname", "nick_name"])
             p.avatarURL = Self.string(data, ["avatar", "avatar_url", "avatar_larger"])
             p.signature = Self.string(data, ["signature", "description"])
@@ -545,30 +996,37 @@ final class DouyinManager: NSObject, ObservableObject {
             p.country = Self.string(data, ["country"])
             p.gender = (data["gender"] as? NSNumber)?.intValue ?? 0
             p.eAccountRole = Self.string(data, ["e_account_role"])
-            profile = p
-            if let encoded = try? JSONEncoder().encode(p) {
-                UserDefaults.standard.set(encoded, forKey: profileCacheKey)
+            result.profileSucceeded = true
+            if accountID == currentAccountID {
+                profile = p
+                if let encoded = try? JSONEncoder().encode(p) {
+                    UserDefaults.standard.set(encoded,
+                                              forKey: profileCacheKey(accountID))
+                }
             }
         } catch {
-            errors.append("资料：\(error.localizedDescription)")
-            handleAPIError(error)
+            result.profileError = "资料：\(error.localizedDescription)"
+            handleAPIError(error, accountID: accountID)
         }
 
         // Own videos (paginated; count clamped to the documented page cap).
+        // Any page failure fails the section: partial pages are reported in
+        // the result but must not replace the stored library.
         var videos: [VideoItem] = []
         var cursor = 0
         var seenCursors: Set<Int> = []
+        var videosFailed = false
         for _ in 0..<5 {
             do {
                 let json = try await getJSON(
                     url: "https://open.douyin.com/video/list/",
-                    query: ["open_id": openID, "cursor": String(cursor),
+                    query: ["open_id": accountID, "cursor": String(cursor),
                             "count": String(DouyinOAuth.clampCount(20))],
                     accessToken: token)
                 let data = (json["data"] as? [String: Any]) ?? [:]
                 let list = (data["list"] as? [[String: Any]]) ?? []
                 for entry in list {
-                    videos.append(parseVideo(entry))
+                    videos.append(parseVideo(entry, accountID: accountID))
                 }
                 let hasMore = (data["has_more"] as? NSNumber)?.boolValue ?? false
                 let nextCursor = (data["cursor"] as? NSNumber)?.intValue ?? 0
@@ -576,58 +1034,105 @@ final class DouyinManager: NSObject, ObservableObject {
                 seenCursors.insert(nextCursor)
                 cursor = nextCursor
             } catch {
-                errors.append("作品：\(error.localizedDescription)")
-                handleAPIError(error)
+                result.videosError = "作品：\(error.localizedDescription)"
+                handleAPIError(error, accountID: accountID)
+                videosFailed = true
                 break
             }
         }
+        result.videos = videos
+        result.videosSucceeded = !videosFailed
 
         // Following / fans totals: only a real total field counts; a page
-        // of results is never presented as the total.
-        followingCount = await fetchCount(path: "https://open.douyin.com/following/list/",
-                                          token: token, errors: &errors, label: "关注")
-        fansCount = await fetchCount(path: "https://open.douyin.com/fans/list/",
-                                     token: token, errors: &errors, label: "粉丝")
+        // of results is never presented as the total. A failed count fetch
+        // keeps the previously synced count for this account.
+        let following = await fetchCount(
+            path: "https://open.douyin.com/following/list/",
+            token: token, accountID: accountID, label: "关注")
+        result.followingSucceeded = following.succeeded
+        result.followingError = following.error
+        result.followingCount = following.count
+        let fans = await fetchCount(
+            path: "https://open.douyin.com/fans/list/",
+            token: token, accountID: accountID, label: "粉丝")
+        result.fansSucceeded = fans.succeeded
+        result.fansError = fans.error
+        result.fansCount = fans.count
 
-        lastSync = Date()
-        UserDefaults.standard.set(lastSync, forKey: "douyin.lastSync")
-        lastError = errors.joined(separator: "；")
-        return videos
+        if accountID == currentAccountID {
+            if following.succeeded {
+                followingCount = following.count
+                persistCount(following.count, accountID: accountID, kind: "following")
+            }
+            if fans.succeeded {
+                fansCount = fans.count
+                persistCount(fans.count, accountID: accountID, kind: "fans")
+            }
+            if result.coreSucceeded {
+                let now = Date()
+                result.syncedAt = now
+                lastSync = now
+                UserDefaults.standard.set(now, forKey: lastSyncKey(accountID))
+            }
+            lastError = result.errors.joined(separator: "；")
+        }
+        refreshAccountSummaries()
+        pendingSyncResult = result
+        return result
     }
 
-    private func handleAPIError(_ error: Error) {
-        guard let apiError = error as? DouyinAPIError else { return }
-        if apiError.isNetwork {
-            loginState = .unverifiedNetwork(apiError.message)
-        } else if apiError.isTokenInvalid {
-            invalidate(reason: "抖音授权已失效（\(apiError.message)），请重新授权。")
+    private func persistCount(_ count: Int?, accountID: String, kind: String) {
+        if let count {
+            UserDefaults.standard.set(count, forKey: countKey(accountID, kind))
+        } else {
+            UserDefaults.standard.removeObject(forKey: countKey(accountID, kind))
         }
     }
 
-    private func fetchCount(path: String, token: String,
-                            errors: inout [String], label: String) async -> Int? {
+    /// RootView / callers consume the pending result after applying it, so
+    /// it is applied exactly once per sync.
+    func consumeSyncResult(id: UUID) {
+        if pendingSyncResult?.id == id { pendingSyncResult = nil }
+    }
+
+    private func handleAPIError(_ error: Error, accountID: String) {
+        guard let apiError = error as? DouyinAPIError else { return }
+        if apiError.isNetwork {
+            if accountID == currentAccountID {
+                loginState = .unverifiedNetwork(apiError.message)
+            }
+        } else if apiError.isTokenInvalid {
+            invalidate(reason: "抖音授权已失效（\(apiError.message)），请重新授权。",
+                       accountID: accountID)
+        }
+    }
+
+    private func fetchCount(path: String, token: String, accountID: String,
+                            label: String)
+        async -> (succeeded: Bool, count: Int?, error: String?) {
         do {
             let json = try await getJSON(
                 url: path,
-                query: ["open_id": openID, "cursor": "0",
+                query: ["open_id": accountID, "cursor": "0",
                         "count": String(DouyinOAuth.clampCount(1))],
                 accessToken: token)
-            return DouyinOAuth.parseTotal(json)
+            return (true, DouyinOAuth.parseTotal(json), nil)
         } catch {
-            errors.append("\(label)：\(error.localizedDescription)")
-            handleAPIError(error)
-            return nil
+            handleAPIError(error, accountID: accountID)
+            return (false, nil, "\(label)：\(error.localizedDescription)")
         }
     }
 
-    private func parseVideo(_ entry: [String: Any]) -> VideoItem {
+    private func parseVideo(_ entry: [String: Any], accountID: String) -> VideoItem {
         let stats = (entry["statistics"] as? [String: Any]) ?? [:]
+        let ownerProfile = accountID == currentAccountID
+            ? profile : cachedProfile(accountID)
         var item = VideoItem(
             id: "douyin-" + Self.string(entry, ["item_id", "id", "video_id"]),
             title: Self.string(entry, ["title"]),
-            author: profile?.nickname ?? "我（抖音）",
-            authorID: openID,
-            avatarURL: profile?.avatarURL ?? "",
+            author: ownerProfile?.nickname ?? "我（抖音）",
+            authorID: accountID,
+            avatarURL: ownerProfile?.avatarURL ?? "",
             caption: Self.string(entry, ["title", "desc"]),
             source: .douyin)
         item.coverURL = Self.string(entry, ["cover", "cover_url", "poster"])

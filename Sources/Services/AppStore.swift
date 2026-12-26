@@ -11,7 +11,15 @@ final class AppStore: ObservableObject {
     @Published var videos: [VideoItem] = []
     @Published var likedIDs: Set<String> = []
     @Published var favoriteIDs: Set<String> = []
+    /// Legacy local follows keyed by author display name (pre-v1.4.0).
+    /// Migrated to followedAuthorIDs on load when unambiguous.
     @Published var followedAuthors: Set<String> = []
+    /// Local follows keyed by stable authorID (Douyin open_id for synced
+    /// works). Local-only: Douyin-side follow writes are not open.
+    @Published var followedAuthorIDs: Set<String> = []
+    /// Tombstones for deleted sample videos: a deleted 示例 never
+    /// re-seeds on relaunch / namespace switch.
+    @Published var deletedSampleIDs: Set<String> = []
     @Published var historyIDs: [String] = []
     @Published var comments: [CommentItem] = []
     @Published var drafts: [Draft] = []
@@ -128,6 +136,8 @@ final class AppStore: ObservableObject {
         var likedIDs: [String]
         var favoriteIDs: [String]
         var followedAuthors: [String]
+        var followedAuthorIDs: [String]
+        var deletedSampleIDs: [String]
         var historyIDs: [String]
         var comments: [CommentItem]
         var drafts: [Draft]
@@ -140,18 +150,24 @@ final class AppStore: ObservableObject {
         var selectedModelID: String
 
         enum CodingKeys: String, CodingKey {
-            case videos, likedIDs, favoriteIDs, followedAuthors, historyIDs,
+            case videos, likedIDs, favoriteIDs, followedAuthors,
+                 followedAuthorIDs, deletedSampleIDs, historyIDs,
                  comments, drafts, notifications, searchHistory, chatMessages,
                  agentTasks, pendingActions, modelConfigs, selectedModelID
         }
         init(videos: [VideoItem], likedIDs: [String], favoriteIDs: [String],
-             followedAuthors: [String], historyIDs: [String], comments: [CommentItem],
+             followedAuthors: [String], followedAuthorIDs: [String] = [],
+             deletedSampleIDs: [String] = [],
+             historyIDs: [String], comments: [CommentItem],
              drafts: [Draft], notifications: [NotificationItem], searchHistory: [String],
              chatMessages: [ChatMessage], agentTasks: [AgentTaskRecord],
              pendingActions: [PendingAction], modelConfigs: [ModelConfig],
              selectedModelID: String) {
             self.videos = videos; self.likedIDs = likedIDs; self.favoriteIDs = favoriteIDs
-            self.followedAuthors = followedAuthors; self.historyIDs = historyIDs
+            self.followedAuthors = followedAuthors
+            self.followedAuthorIDs = followedAuthorIDs
+            self.deletedSampleIDs = deletedSampleIDs
+            self.historyIDs = historyIDs
             self.comments = comments; self.drafts = drafts; self.notifications = notifications
             self.searchHistory = searchHistory; self.chatMessages = chatMessages
             self.agentTasks = agentTasks; self.pendingActions = pendingActions
@@ -163,6 +179,9 @@ final class AppStore: ObservableObject {
             likedIDs = try c.decodeIfPresent([String].self, forKey: .likedIDs) ?? []
             favoriteIDs = try c.decodeIfPresent([String].self, forKey: .favoriteIDs) ?? []
             followedAuthors = try c.decodeIfPresent([String].self, forKey: .followedAuthors) ?? []
+            // Absent in pre-v1.4.0 snapshots.
+            followedAuthorIDs = try c.decodeIfPresent([String].self, forKey: .followedAuthorIDs) ?? []
+            deletedSampleIDs = try c.decodeIfPresent([String].self, forKey: .deletedSampleIDs) ?? []
             historyIDs = try c.decodeIfPresent([String].self, forKey: .historyIDs) ?? []
             comments = try c.decodeIfPresent([CommentItem].self, forKey: .comments) ?? []
             drafts = try c.decodeIfPresent([Draft].self, forKey: .drafts) ?? []
@@ -180,6 +199,8 @@ final class AppStore: ObservableObject {
             try c.encode(likedIDs, forKey: .likedIDs)
             try c.encode(favoriteIDs, forKey: .favoriteIDs)
             try c.encode(followedAuthors, forKey: .followedAuthors)
+            try c.encode(followedAuthorIDs, forKey: .followedAuthorIDs)
+            try c.encode(deletedSampleIDs, forKey: .deletedSampleIDs)
             try c.encode(historyIDs, forKey: .historyIDs)
             try c.encode(comments, forKey: .comments)
             try c.encode(drafts, forKey: .drafts)
@@ -200,9 +221,12 @@ final class AppStore: ObservableObject {
         migrateLegacyDataIfNeeded()
         load()
         if videos.isEmpty {
-            videos = Self.sampleVideos()
-            notify(title: "欢迎使用轻抖", body: "首页已内置 3 条明确标注的示例测试流（Apple 公开 HLS），用于验证播放器，可随时删除。导入本地视频或登录抖音授权后，内容会显示在这里。")
-            save()
+            let seed = Self.sampleVideos().filter { !deletedSampleIDs.contains($0.id) }
+            if !seed.isEmpty {
+                videos = seed
+                notify(title: "欢迎使用轻抖", body: "首页已内置明确标注的示例测试流（Apple 公开 HLS），用于验证播放器，可随时删除，删除后不再出现。导入本地视频或登录抖音授权后，内容会显示在这里。")
+                save()
+            }
         }
         if selectedModelID.isEmpty { selectedModelID = modelConfigs[0].id }
     }
@@ -224,11 +248,12 @@ final class AppStore: ObservableObject {
         save()
         accountNamespace = target
         videos = []; likedIDs = []; favoriteIDs = []; followedAuthors = []
+        followedAuthorIDs = []; deletedSampleIDs = []
         historyIDs = []; comments = []; drafts = []; notifications = []
         searchHistory = []; chatMessages = []; agentTasks = []; pendingActions = []
         load()
         if target == "guest" && videos.isEmpty {
-            videos = Self.sampleVideos()
+            videos = Self.sampleVideos().filter { !deletedSampleIDs.contains($0.id) }
         }
         if selectedModelID.isEmpty { selectedModelID = modelConfigs[0].id }
         save()
@@ -240,6 +265,7 @@ final class AppStore: ObservableObject {
         try? FileManager.default.removeItem(at: url)
         if namespace == accountNamespace {
             videos = []; likedIDs = []; favoriteIDs = []; followedAuthors = []
+            followedAuthorIDs = []; deletedSampleIDs = []
             historyIDs = []; comments = []; drafts = []; notifications = []
             searchHistory = []; chatMessages = []; agentTasks = []; pendingActions = []
             if namespace == "guest" { videos = Self.sampleVideos() }
@@ -268,6 +294,8 @@ final class AppStore: ObservableObject {
         likedIDs = Set(snap.likedIDs)
         favoriteIDs = Set(snap.favoriteIDs)
         followedAuthors = Set(snap.followedAuthors)
+        followedAuthorIDs = Set(snap.followedAuthorIDs)
+        deletedSampleIDs = Set(snap.deletedSampleIDs)
         historyIDs = snap.historyIDs
         comments = snap.comments
         drafts = snap.drafts
@@ -278,12 +306,34 @@ final class AppStore: ObservableObject {
         pendingActions = snap.pendingActions
         if !snap.modelConfigs.isEmpty { modelConfigs = snap.modelConfigs }
         selectedModelID = snap.selectedModelID
+        if migrateFollowedAuthorsToIDs() { save() }
+    }
+
+    /// Pre-v1.4.0 follows were keyed by display name. When a name maps to
+    /// exactly one authorID in the library, move it to the ID set; ambiguous
+    /// or unknown names stay as legacy name follows (still honoured).
+    @discardableResult
+    func migrateFollowedAuthorsToIDs() -> Bool {
+        var changed = false
+        for name in Array(followedAuthors) {
+            let ids = Set(videos.filter { $0.author == name && !$0.authorID.isEmpty }
+                .map { $0.authorID })
+            if ids.count == 1, let id = ids.first {
+                followedAuthorIDs.insert(id)
+                followedAuthors.remove(name)
+                changed = true
+            }
+        }
+        return changed
     }
 
     func save() {
         let snap = Snapshot(
             videos: videos, likedIDs: Array(likedIDs), favoriteIDs: Array(favoriteIDs),
-            followedAuthors: Array(followedAuthors), historyIDs: historyIDs,
+            followedAuthors: Array(followedAuthors),
+            followedAuthorIDs: Array(followedAuthorIDs),
+            deletedSampleIDs: Array(deletedSampleIDs),
+            historyIDs: historyIDs,
             comments: comments, drafts: drafts, notifications: notifications,
             searchHistory: searchHistory, chatMessages: Array(chatMessages.suffix(200)),
             agentTasks: Array(agentTasks.suffix(100)),
@@ -328,9 +378,46 @@ final class AppStore: ObservableObject {
         if favoriteIDs.contains(video.id) { favoriteIDs.remove(video.id) } else { favoriteIDs.insert(video.id) }
         save()
     }
-    func toggleFollow(author: String) {
-        if followedAuthors.contains(author) { followedAuthors.remove(author) } else { followedAuthors.insert(author) }
+    func isFollowing(author: String, authorID: String = "") -> Bool {
+        if !authorID.isEmpty && followedAuthorIDs.contains(authorID) { return true }
+        return followedAuthors.contains(author)
+    }
+    func isFollowing(_ video: VideoItem) -> Bool {
+        isFollowing(author: video.author, authorID: video.authorID)
+    }
+    /// Local follow toggle. With a stable authorID the follow is keyed by
+    /// ID (and any legacy name entry for the same author is folded in);
+    /// without one it falls back to the display name. This never writes to
+    /// Douyin — follow/unfollow there is officially not open.
+    func toggleFollow(author: String, authorID: String = "") {
+        if !authorID.isEmpty {
+            if followedAuthorIDs.contains(authorID) || followedAuthors.contains(author) {
+                followedAuthorIDs.remove(authorID)
+                followedAuthors.remove(author)
+            } else {
+                followedAuthorIDs.insert(authorID)
+            }
+        } else if followedAuthors.contains(author) {
+            followedAuthors.remove(author)
+        } else {
+            followedAuthors.insert(author)
+        }
         save()
+    }
+    func toggleFollow(_ video: VideoItem) {
+        toggleFollow(author: video.author, authorID: video.authorID)
+    }
+    /// Display names of all locally followed authors (ID follows resolved
+    /// through the library, plus unresolved legacy name follows).
+    var followedAuthorNames: [String] {
+        var names = followedAuthors
+        for video in videos where followedAuthorIDs.contains(video.authorID) {
+            names.insert(video.author)
+        }
+        return names.sorted()
+    }
+    var localFollowCount: Int {
+        followedAuthorIDs.count + followedAuthors.count
     }
     func recordHistory(_ video: VideoItem) {
         historyIDs.removeAll { $0 == video.id }
@@ -339,6 +426,7 @@ final class AppStore: ObservableObject {
         save()
     }
     func deleteVideo(_ video: VideoItem) {
+        if video.isDemo { deletedSampleIDs.insert(video.id) }
         videos.removeAll { $0.id == video.id }
         likedIDs.remove(video.id)
         favoriteIDs.remove(video.id)
@@ -352,10 +440,29 @@ final class AppStore: ObservableObject {
         save()
     }
     /// Replace all Douyin-sourced videos with a fresh sync result.
+    /// Callers must only pass a successful works fetch (see applyDouyinSync);
+    /// passing an empty array here really does clear synced works.
     func replaceDouyinVideos(_ fresh: [VideoItem]) {
         videos.removeAll { $0.source == .douyin }
         videos.insert(contentsOf: fresh, at: 0)
         save()
+    }
+
+    /// Apply a structured sync result into the matching account namespace.
+    /// - Switches namespace to the result's account first (login flow).
+    /// - Replaces works ONLY when the works section succeeded; a failed
+    ///   fetch keeps the previously synced works untouched.
+    /// - Refuses stale results whose account is no longer the active one.
+    /// Returns true when works were applied.
+    @discardableResult
+    func applyDouyinSync(_ result: DouyinSyncResult,
+                         currentOpenID: String) -> Bool {
+        guard !result.accountID.isEmpty,
+              result.accountID == currentOpenID else { return false }
+        switchAccount(namespace: result.accountID)
+        guard result.videosSucceeded else { return false }
+        replaceDouyinVideos(result.videos)
+        return true
     }
 
     func commentsFor(_ videoID: String) -> [CommentItem] {
@@ -365,9 +472,17 @@ final class AppStore: ObservableObject {
         comments.append(CommentItem(videoID: videoID, author: author, text: text, replyToID: replyToID))
         save()
     }
+    /// True toggle for a local comment like: flips likedByMe and moves the
+    /// count by exactly one in the matching direction (never below zero).
     func toggleCommentLike(_ comment: CommentItem) {
         if let i = comments.firstIndex(where: { $0.id == comment.id }) {
-            comments[i].likeCount += 1
+            if comments[i].likedByMe {
+                comments[i].likedByMe = false
+                comments[i].likeCount = max(0, comments[i].likeCount - 1)
+            } else {
+                comments[i].likedByMe = true
+                comments[i].likeCount += 1
+            }
             save()
         }
     }

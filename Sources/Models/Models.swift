@@ -14,6 +14,57 @@ enum VideoSource: String, Codable, CaseIterable {
         case .sample: return "示例源"
         }
     }
+    /// Short badge text for grids / rails.
+    var badgeLabel: String {
+        switch self {
+        case .douyin: return "授权作品"
+        case .local: return "本地"
+        case .remote: return "直链"
+        case .sample: return "示例"
+        }
+    }
+}
+
+/// The three interaction classes shown everywhere counts appear. Official
+/// counts come from the last Douyin sync; local interactions live only on
+/// this device; Douyin-side like/comment/follow writes are not open to
+/// third parties and must never be implied.
+enum InteractionSource: String, CaseIterable {
+    case officialCount
+    case localOnly
+    case unsupported
+    var label: String {
+        switch self {
+        case .officialCount: return "官方计数（最近同步）"
+        case .localOnly: return "本地互动（仅本机）"
+        case .unsupported: return "抖音侧互动官方未开放"
+        }
+    }
+    /// Truthful interaction caption for one video.
+    static func caption(for video: VideoItem) -> String {
+        switch video.source {
+        case .douyin:
+            return "赞/评论/分享为\(InteractionSource.officialCount.label) · "
+                + "点赞/收藏/评论为\(InteractionSource.localOnly.label) · "
+                + InteractionSource.unsupported.label
+        case .sample:
+            return "示例 · \(InteractionSource.localOnly.label)，不计入喜欢/收藏 · "
+                + InteractionSource.unsupported.label
+        case .local, .remote:
+            return "\(InteractionSource.localOnly.label) · 无官方计数（暂无数据） · "
+                + InteractionSource.unsupported.label
+        }
+    }
+    /// Where a share actually points, so the share button can say so.
+    static func shareLabel(for video: VideoItem, hasLocalFile: Bool) -> String {
+        if !video.originalURL.isEmpty { return "分享·原链接" }
+        if !video.playURL.isEmpty { return "分享·直链" }
+        if hasLocalFile { return "分享·本地文件" }
+        return "分享·文本"
+    }
+    static func shareText(for video: VideoItem) -> String {
+        "《\(video.title)》—— 来自轻抖（来源：\(video.source.label)）"
+    }
 }
 
 struct VideoItem: Identifiable, Codable, Hashable {
@@ -59,6 +110,38 @@ struct CommentItem: Identifiable, Codable, Hashable {
     var createdAt: Date = Date()
     var likeCount: Int = 0
     var replyToID: String = ""
+    /// Whether *I* liked this local comment (v1.4.0). Toggling flips this
+    /// and moves likeCount by exactly one in the matching direction.
+    var likedByMe: Bool = false
+}
+
+extension CommentItem {
+    enum CodingKeys: String, CodingKey {
+        case id, videoID, author, text, createdAt, likeCount, replyToID, likedByMe
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        videoID = try c.decodeIfPresent(String.self, forKey: .videoID) ?? ""
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        likeCount = try c.decodeIfPresent(Int.self, forKey: .likeCount) ?? 0
+        replyToID = try c.decodeIfPresent(String.self, forKey: .replyToID) ?? ""
+        // Absent in pre-v1.4.0 snapshots: not liked by me.
+        likedByMe = try c.decodeIfPresent(Bool.self, forKey: .likedByMe) ?? false
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(videoID, forKey: .videoID)
+        try c.encode(author, forKey: .author)
+        try c.encode(text, forKey: .text)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(likeCount, forKey: .likeCount)
+        try c.encode(replyToID, forKey: .replyToID)
+        try c.encode(likedByMe, forKey: .likedByMe)
+    }
 }
 
 enum DraftKind: String, Codable, CaseIterable {
@@ -260,6 +343,46 @@ struct DouyinProfile: Codable, Hashable {
     var country: String = ""
     var gender: Int = 0
     var eAccountRole: String = ""
+
+    var maskedAuthorizationID: String { Self.maskAuthorizationID(openID) }
+    var maskedAuthorizationIDLabel: String {
+        Self.maskedAuthorizationIDLabel(openID)
+    }
+
+    /// Mask an open_id for display: first 4 + … + last 4. Short IDs show
+    /// less so the full value is never revealed. This is the OAuth
+    /// authorization ID — it is NOT the user's Douyin handle （抖音号）,
+    /// which the official API does not return here.
+    static func maskAuthorizationID(_ openID: String) -> String {
+        let id = openID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id.isEmpty { return "未知" }
+        if id.count <= 8 {
+            return "\(id.prefix(2))…\(id.suffix(2))"
+        }
+        return "\(id.prefix(4))…\(id.suffix(4))"
+    }
+    static func maskedAuthorizationIDLabel(_ openID: String) -> String {
+        "授权 ID（open_id，非抖音号）：\(maskAuthorizationID(openID))"
+    }
+}
+
+/// One authorized Douyin account as shown in account switchers. Carries no
+/// token; `isAuthorized` is false after logout/invalidation, when the entry
+/// is kept only so the user can re-authorize or clear its local data.
+struct DouyinAccountSummary: Identifiable, Hashable {
+    var openID: String
+    var nickname: String = ""
+    var avatarURL: String = ""
+    var isCurrent: Bool = false
+    var isAuthorized: Bool = false
+    var lastSync: Date? = nil
+    var id: String { openID }
+    var maskedAuthorizationID: String {
+        DouyinProfile.maskAuthorizationID(openID)
+    }
+    var displayName: String {
+        nickname.isEmpty ? "抖音账号 \(maskedAuthorizationID)" : nickname
+    }
 }
 
 enum ModelProvider: String, Codable, CaseIterable, Identifiable {

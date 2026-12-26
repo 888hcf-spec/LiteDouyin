@@ -84,9 +84,18 @@ struct RootView: View {
         .onChange(of: store.showAgent) { _, open in
             if open { resignKeyboard() }
         }
-        .onAppear { syncAccountNamespace() }
+        .onAppear {
+            syncAccountNamespace()
+            applyPendingSyncResult()
+        }
         .onChange(of: douyin.openID) { _, _ in syncAccountNamespace() }
         .onChange(of: douyin.loginState) { _, _ in syncAccountNamespace() }
+        // Login / re-authorize / account switch finish inside
+        // DouyinManager, which publishes the structured sync result;
+        // RootView is the orchestrator that lands it in AppStore.
+        .onChange(of: douyin.pendingSyncResult?.id) { _, _ in
+            applyPendingSyncResult()
+        }
     }
 
     @ViewBuilder
@@ -173,6 +182,18 @@ struct RootView: View {
     private func syncAccountNamespace() {
         let target = douyin.isLoggedIn && !douyin.openID.isEmpty ? douyin.openID : "guest"
         store.switchAccount(namespace: target)
+    }
+
+    /// Apply the manager's pending sync result: switch to that account's
+    /// namespace first, then replace works only if the works section
+    /// succeeded (a failed fetch keeps the old library). Stale results
+    /// (account no longer active) are consumed and dropped.
+    private func applyPendingSyncResult() {
+        guard let result = douyin.pendingSyncResult else { return }
+        if douyin.isLoggedIn && result.accountID == douyin.openID {
+            store.applyDouyinSync(result, currentOpenID: douyin.openID)
+        }
+        douyin.consumeSyncResult(id: result.id)
     }
 }
 
