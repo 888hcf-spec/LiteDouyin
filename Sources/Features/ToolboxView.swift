@@ -68,8 +68,14 @@ struct ToolboxView: View {
                             await loadMetadata(selected)
                         }
                         Button {
-                            store.selectedTab = 2
+                            // Agent is a full-screen cover now (v1.3.0),
+                            // not tab 2 （消息）. Dismiss this sheet first,
+                            // then present, so the two presentations do
+                            // not collide.
                             dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                store.showAgent = true
+                            }
                         } label: {
                             Label("AI 总结这个视频（去 Agent）", systemImage: "sparkles")
                         }

@@ -808,14 +808,114 @@ extension LiteDouyinTests {
     }
 
     func testInitialTabLaunchArgument() {
+        // v1.3.0 tab semantics: 0 首页 / 1 朋友 / 2 消息 / 3 我的
+        // (tab 2 was Agent before v1.3.0; Agent now opens from 消息).
         XCTAssertEqual(AppStore.initialTabFromLaunchArguments(["app"]), 0)
+        for tab in 0...3 {
+            XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
+                ["app", "-initialTab", "\(tab)"]), tab)
+        }
+        // Out-of-range, non-numeric and missing values fall back to 首页.
         XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
-            ["app", "-initialTab", "2"]), 2)
+            ["app", "-initialTab", "-1"]), 0)
+        XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
+            ["app", "-initialTab", "4"]), 0)
         XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
             ["app", "-initialTab", "9"]), 0)
+        XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
+            ["app", "-initialTab", "abc"]), 0)
         XCTAssertEqual(AppStore.initialTabFromLaunchArguments(
             ["app", "-initialTab"]), 0)
         XCTAssertEqual(AppStore.launchArgumentValue(
             "-initialSheet", ["app", "-initialSheet", "drafts"]), "drafts")
+        // v1.3.0 CI screenshot switches are consumed via the same generic
+        // launch-argument reader in AppStore (-initialSidebar 1 opens the
+        // sidebar, -initialAgent 1 opens the assistant from 消息).
+        XCTAssertEqual(AppStore.launchArgumentValue(
+            "-initialSidebar", ["app", "-initialTab", "0", "-initialSidebar", "1"]), "1")
+        XCTAssertEqual(AppStore.launchArgumentValue(
+            "-initialAgent", ["app", "-initialTab", "2", "-initialAgent", "1"]), "1")
+        XCTAssertNil(AppStore.launchArgumentValue("-initialSidebar", ["app"]))
+        XCTAssertNil(AppStore.launchArgumentValue("-initialAgent", ["app", "-initialAgent"]))
+    }
+}
+
+// MARK: - v1.3.0 navigation / messages-agent / glass tests
+// Four tabs 首页/朋友/消息/我的; Agent「小轻」is entered from 消息, search
+// and the sidebar are overlay entries instead of tabs.
+
+extension LiteDouyinTests {
+
+    func testTabTitlesFourTabs() {
+        XCTAssertEqual(RootView.tabTitles, ["首页", "朋友", "消息", "我的"])
+        XCTAssertEqual(RootView.tabTitles.count, 4)
+        XCTAssertEqual(Set(RootView.tabTitles).count, 4, "tab titles must be unique")
+        // Index semantics the rest of the app (and -initialTab) relies on.
+        XCTAssertEqual(RootView.tabTitles[0], "首页")
+        XCTAssertEqual(RootView.tabTitles[1], "朋友")
+        XCTAssertEqual(RootView.tabTitles[2], "消息")
+        XCTAssertEqual(RootView.tabTitles[3], "我的")
+        // 搜索 / Agent are no longer tabs in v1.3.0.
+        XCTAssertFalse(RootView.tabTitles.contains("搜索"))
+        XCTAssertFalse(RootView.tabTitles.contains("Agent"))
+    }
+
+    func testAssistantEntryStatusUnconfigured() {
+        // Without a configured model the 消息页 assistant entry must say so,
+        // whatever the capsule would otherwise claim.
+        for capsule in ["待机中", "任务已完成", "正在思考", ""] {
+            let text = AssistantEntryStatus.text(
+                isModelConfigured: false, capsuleText: capsule)
+            XCTAssertTrue(text.contains("尚未配置模型"),
+                          "unconfigured entry must not pose as ready: \(text)")
+        }
+    }
+
+    func testAssistantEntryStatusConfiguredShowsRealCapsule() {
+        // Configured: the entry reflects the real capsule state (standby
+        // when idle) and never claims the model is unconfigured.
+        let standby = AssistantEntryStatus.text(
+            isModelConfigured: true, capsuleText: "待机中")
+        XCTAssertTrue(standby.contains("待机中"))
+        XCTAssertFalse(standby.contains("尚未配置模型"))
+        let thinking = AssistantEntryStatus.text(
+            isModelConfigured: true, capsuleText: "正在思考")
+        XCTAssertTrue(thinking.contains("正在思考"))
+        XCTAssertFalse(thinking.contains("尚未配置模型"))
+    }
+
+    @MainActor
+    func testAppStoreNavigationOverlayDefaults() {
+        // Sidebar / assistant / search overlays start closed in normal use
+        // (CI opens them only via -initialSidebar / -initialAgent).
+        let store = AppStore()
+        XCTAssertFalse(store.sidebarOpen)
+        XCTAssertFalse(store.showAgent)
+        XCTAssertFalse(store.showSearch)
+        store.sidebarOpen = true
+        store.showAgent = true
+        store.showSearch = true
+        XCTAssertTrue(store.sidebarOpen)
+        XCTAssertTrue(store.showAgent)
+        XCTAssertTrue(store.showSearch)
+    }
+
+    func testGlassModifiersConstructible() {
+        // The Liquid Glass wrappers in DesignSystem/Glass.swift must stay
+        // constructible on the deployment target (iOS 26+ glassEffect with
+        // material fallback below); pages call these, never glassEffect
+        // directly.
+        XCTAssertNil(GlassCapsuleModifier().tint)
+        XCTAssertNotNil(GlassCapsuleModifier(tint: .blue).tint)
+        _ = GlassCircleModifier()
+        XCTAssertEqual(GlassRoundedModifier().radius, 20)
+        XCTAssertEqual(GlassRoundedModifier(radius: 12).radius, 12)
+        _ = Text("胶囊").glassCapsule()
+        _ = Text("胶囊").glassCapsule(tint: .blue)
+        _ = Text("圆").glassCircle()
+        _ = Text("卡片").glassRounded()
+        _ = Text("卡片").glassRounded(radius: 12)
+        _ = GlassGroup { Text("分组") }
+        _ = GlassGroup(spacing: 8) { Text("分组") }
     }
 }

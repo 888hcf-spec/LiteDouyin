@@ -1,41 +1,58 @@
 import SwiftUI
 import UIKit
 
-/// Four-tab root: 首页 / 搜索 / Agent / 我的. Publishing lives on the feed
-/// as a floating glass button so the tab bar stays minimal.
+/// Four-tab root (v1.3.0): 首页 / 朋友 / 消息 / 我的. Search and the
+/// Agent are no longer tabs — Search presents as a sheet and the Agent
+/// as a full-screen cover over the current page (`store.showSearch` /
+/// `store.showAgent`), opened from the Feed/Friends top bars, the
+/// sidebar, the toolbox and the Messages page. Publishing lives on the
+/// feed as a floating glass button so the tab bar stays minimal.
 ///
 /// The tab bar is custom (not TabView) on purpose: iOS covers the system
 /// tab bar with the keyboard, which made tab switching impossible while
-/// typing in Agent (iPhone 13 real-device report). Here the bar lives in
-/// a bottom `safeAreaInset`, so when the keyboard rises the bar rides
-/// directly above the keyboard — always visible and tappable — and the
-/// page content (including the Agent composer) shrinks above it. No view
-/// ignores the keyboard safe area. When the keyboard dismisses, the bar
-/// returns to its normal position above the home indicator.
+/// typing (iPhone 13 real-device report). Here the floating glass
+/// capsule lives in a bottom `safeAreaInset`, so when the keyboard
+/// rises the bar rides directly above the keyboard — always visible and
+/// tappable — and the page content shrinks above it. No view ignores
+/// the keyboard safe area. When the keyboard dismisses, the bar returns
+/// to its normal position above the home indicator.
 ///
 /// All four pages stay mounted (opacity + hit-testing toggled) so scroll
 /// position, composer text and player state survive tab switches; pages
-/// observe `store.selectedTab` to pause playback / drop focus when hidden.
+/// observe `store.selectedTab` to pause playback / drop focus when
+/// hidden, and switching tabs resigns first responder here so a hidden
+/// page never keeps the keyboard up.
 struct RootView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var douyin: DouyinManager
+
+    /// Bottom tab titles by index: 0 首页 / 1 朋友 / 2 消息 / 3 我的.
+    static let tabTitles = ["首页", "朋友", "消息", "我的"]
 
     private struct TabItem: Identifiable {
         let id: Int
         let title: String
         let icon: String
+        let selectedIcon: String
     }
 
     private let tabs = [
-        TabItem(id: 0, title: "首页", icon: "play.rectangle.fill"),
-        TabItem(id: 1, title: "搜索", icon: "magnifyingglass"),
-        TabItem(id: 2, title: "Agent", icon: "sparkles"),
-        TabItem(id: 3, title: "我的", icon: "person.crop.circle.fill")
+        TabItem(id: 0, title: RootView.tabTitles[0],
+                icon: "play.rectangle", selectedIcon: "play.rectangle.fill"),
+        TabItem(id: 1, title: RootView.tabTitles[1],
+                icon: "person.2", selectedIcon: "person.2.fill"),
+        TabItem(id: 2, title: RootView.tabTitles[2],
+                icon: "message", selectedIcon: "message.fill"),
+        TabItem(id: 3, title: RootView.tabTitles[3],
+                icon: "person.crop.circle", selectedIcon: "person.crop.circle.fill")
     ]
 
-    /// Tab bar content height (excluding the home-indicator safe area,
-    /// which the safeAreaInset container adds automatically).
-    static let tabBarHeight: CGFloat = 56
+    /// Floating capsule height (buttons + capsule padding), excluding
+    /// the outer margins and the home-indicator safe area, which the
+    /// safeAreaInset container adds automatically.
+    static let tabBarHeight: CGFloat = 58
+
+    @Namespace private var tabPill
 
     var body: some View {
         ZStack {
@@ -43,20 +60,29 @@ struct RootView: View {
             // the feed's immersive video area stays dark on top of it.
             LDTheme.background.ignoresSafeArea()
             page(0) { FeedView() }
-            page(1) { SearchView() }
-            page(2) { AgentView() }
+            page(1) { FriendsView() }
+            page(2) { MessagesView() }
             page(3) { ProfileView() }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
+        // Left drawer + scrim above pages and tab bar; layout underneath
+        // never shifts, closing restores the exact previous state.
+        .overlay { SidebarView() }
+        .sheet(isPresented: $store.showSearch) {
+            SearchView().presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(isPresented: $store.showAgent) { AgentView() }
         .tint(LDTheme.accentCyan)
         // Stored preference (Settings「外观」), or the -appearance launch
         // override for CI screenshots/debug. Switching is immediate.
         .preferredColorScheme(
             LDAppearance.effectiveColorScheme(storedRaw: store.appearanceRaw))
-        .onChange(of: store.selectedTab) { _, _ in
-            UIApplication.shared.sendAction(
-                #selector(UIResponder.resignFirstResponder),
-                to: nil, from: nil, for: nil)
+        .onChange(of: store.selectedTab) { _, _ in resignKeyboard() }
+        .onChange(of: store.sidebarOpen) { _, open in
+            if open { resignKeyboard() }
+        }
+        .onChange(of: store.showAgent) { _, open in
+            if open { resignKeyboard() }
         }
         .onAppear { syncAccountNamespace() }
         .onChange(of: douyin.openID) { _, _ in syncAccountNamespace() }
@@ -72,47 +98,74 @@ struct RootView: View {
             .allowsHitTesting(active)
             .accessibilityHidden(!active)
             .zIndex(active ? 1 : 0)
+            .animation(.easeInOut(duration: 0.2), value: store.selectedTab)
     }
 
+    /// Floating glass capsule tab bar: native Liquid Glass on iOS 26+
+    /// (`glassCapsule` / `GlassGroup` in Glass.swift), system material
+    /// below. The selected tab gets a sliding pill behind icon + label.
     private var tabBar: some View {
-        HStack(spacing: 0) {
-            ForEach(tabs) { tab in
-                Button {
-                    guard store.selectedTab != tab.id else { return }
-                    store.selectedTab = tab.id
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 21))
-                            .overlay(alignment: .topTrailing) {
-                                if tab.id == 3 && store.unreadCount > 0 {
-                                    Text("\(min(store.unreadCount, 99))")
-                                        .font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
-                                        .padding(.horizontal, 5).padding(.vertical, 1)
-                                        .background(LDTheme.accentPink, in: Capsule())
-                                        .offset(x: 14, y: -6)
-                                }
-                            }
-                        Text(tab.title).font(.caption2)
-                    }
-                    .foregroundStyle(store.selectedTab == tab.id
-                                     ? LDTheme.textPrimary : LDTheme.textSecondary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: Self.tabBarHeight)
-                    .contentShape(Rectangle())
+        GlassGroup {
+            HStack(spacing: 2) {
+                ForEach(tabs) { tab in
+                    tabButton(tab)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tab.title)
-                .accessibilityAddTraits(store.selectedTab == tab.id ? .isSelected : [])
             }
+            .padding(4)
+            .glassCapsule()
+            .shadow(color: Color.black.opacity(0.14), radius: 16, y: 6)
         }
-        .padding(.horizontal, 8)
-        // Solid token background (no blur) so the bar matches the page
-        // in both modes and stays crisp above the keyboard.
-        .background(LDTheme.background)
-        .overlay(alignment: .top) {
-            Rectangle().fill(LDTheme.separator).frame(height: 0.5)
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
+    private func tabButton(_ tab: TabItem) -> some View {
+        let selected = store.selectedTab == tab.id
+        return Button {
+            guard store.selectedTab != tab.id else { return }
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                store.selectedTab = tab.id
+            }
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: selected ? tab.selectedIcon : tab.icon)
+                    .font(.system(size: 20, weight: selected ? .semibold : .regular))
+                    .overlay(alignment: .topTrailing) {
+                        if tab.id == 2 && store.unreadCount > 0 {
+                            Text("\(min(store.unreadCount, 99))")
+                                .font(.caption2.bold()).foregroundStyle(LDTheme.textOnVideo)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(LDTheme.accentPink, in: Capsule())
+                                .offset(x: 14, y: -6)
+                        }
+                    }
+                Text(tab.title)
+                    .font(.caption2.weight(selected ? .semibold : .regular))
+            }
+            .foregroundStyle(selected ? LDTheme.textPrimary : LDTheme.textSecondary)
+            .frame(maxWidth: .infinity)
+            .frame(height: Self.tabBarHeight - 8)
+            .background {
+                if selected {
+                    Capsule()
+                        .fill(LDTheme.textPrimary.opacity(0.10))
+                        .matchedGeometryEffect(id: "tabPill", in: tabPill)
+                }
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tab.title)
+        .accessibilityValue(tab.id == 2 && store.unreadCount > 0
+                            ? "\(store.unreadCount) 条未读" : "")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func resignKeyboard() {
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil, from: nil, for: nil)
     }
 
     /// Local data isolation: logged-in account data lives in its own

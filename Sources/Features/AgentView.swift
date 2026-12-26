@@ -154,10 +154,13 @@ private struct AgentQuickAction: Identifiable {
 
 // MARK: - Agent page
 
-/// Agent page, Dots-style layout: navigation bar （小轻 + task records)
-/// → large mascot fixed at the visual centre → real-status capsule →
-/// intro / current task → quick actions / recent tasks / conversation →
-/// fixed two-row composer.
+/// Agent page, Dots-style layout, presented full-screen from the
+/// Messages tab's 小轻 entry card (RootView fullScreenCover on
+/// `store.showAgent`): navigation bar (back + 小轻 + new conversation +
+/// task records) → large mascot fixed at the visual centre →
+/// real-status capsule → intro / current task → quick actions / recent
+/// tasks / conversation → fixed two-row composer. The mascot is 轻抖's
+/// original blue 小轻， not a Dots asset.
 ///
 /// Appearance: fully semantic colours (systemBackground / primary /
 /// secondary / secondarySystemBackground …) so the page follows
@@ -166,8 +169,9 @@ private struct AgentQuickAction: Identifiable {
 /// The blue mascot itself is unchanged across appearances.
 ///
 /// Keyboard rules (unchanged): focus is only ever gained by tapping the
-/// text field; nothing auto-focuses on appear / tab return, focus is
-/// never persisted, and dismissal is via the keyboard toolbar, the
+/// text field; nothing auto-focuses on appear / re-opening the cover,
+/// focus is never persisted, leaving (back button / onDisappear) always
+/// resigns it, and dismissal is via the keyboard toolbar, the
 /// composer's chevron, tapping the chat area, or interactive scrolling.
 /// Sending happens only via the send button with non-empty text; quick
 /// actions, suggestions, attachments and mascot taps never send.
@@ -185,6 +189,7 @@ struct AgentView: View {
     /// pops the keyboard.
     @FocusState private var inputFocused: Bool
     @State private var showModelSettings = false
+    @State private var showNewConversationConfirm = false
 
     private var capsuleInput: AgentStatusCapsule.Input {
         AgentStatusCapsule.Input(
@@ -235,24 +240,60 @@ struct AgentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(Color(.systemBackground), for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    // Back to the Messages tab: resign focus first so
+                    // the keyboard never lingers over the cover close.
+                    Button {
+                        inputFocused = false
+                        store.showAgent = false
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.headline)
+                            .frame(width: 36, height: 36)
+                            .glassCircle()
+                    }
+                    .accessibilityLabel("返回消息")
                     Button {
                         inputFocused = false
                         showModelSettings = true
                     } label: {
                         Image(systemName: "gearshape")
+                            .frame(width: 36, height: 36)
+                            .glassCircle()
                     }
                     .accessibilityLabel("模型设置")
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button { showTasks = true } label: {
-                        Label("任务记录", systemImage: "list.bullet.rectangle")
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button { requestNewConversation() } label: {
+                        Image(systemName: "square.and.pencil")
+                            .frame(width: 36, height: 36)
+                            .glassCircle()
                     }
+                    .accessibilityLabel("新建对话")
+                    .accessibilityHint("清空当前对话消息，任务记录保留")
+                    Button {
+                        inputFocused = false
+                        showTasks = true
+                    } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                            .frame(width: 36, height: 36)
+                            .glassCircle()
+                    }
+                    .accessibilityLabel("任务记录")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("收起键盘") { inputFocused = false }
                 }
+            }
+            .confirmationDialog("新建对话？", isPresented: $showNewConversationConfirm,
+                                titleVisibility: .visible) {
+                Button("清空对话并新建", role: .destructive) {
+                    startNewConversation()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("当前对话消息将被清空且无法恢复；之前的任务记录会保留，可在「任务记录」里查看。")
             }
             .sheet(isPresented: $showTasks) { TaskRecordsView() }
             .sheet(isPresented: $showModelSettings, onDismiss: {
@@ -275,21 +316,55 @@ struct AgentView: View {
                 if shown { inputFocused = false }
             }
             .onAppear {
-                // Cold start / first appearance: keyboard stays closed
+                // Cold start / cover opening: keyboard stays closed
                 // (focus untouched); refresh the truthful model status.
                 agent.refreshModelStatusText()
             }
-            .onChange(of: store.selectedTab) { _, tab in
-                // Pages stay mounted under the custom tab bar, so tab
-                // switches arrive here instead of onDisappear: leaving
-                // Agent drops the keyboard; returning never re-focuses.
-                if tab != 2 {
-                    inputFocused = false
-                } else {
-                    agent.refreshModelStatusText()
-                }
+            .onDisappear {
+                // Presented as a full-screen cover now, not a tab:
+                // leaving for any reason drops the keyboard (and any
+                // live dictation); re-opening never re-focuses.
+                inputFocused = false
+                if speech.isRecording { speech.stop() }
             }
         }
+    }
+
+    // MARK: New conversation
+
+    /// New-conversation entry. `chatMessages` and `agentTasks` are
+    /// separate persisted arrays in AppStore, so clearing the former
+    /// (after confirmation) starts a genuinely fresh conversation —
+    /// including the model's recent-message context — while every task
+    /// record stays viewable under 任务记录 / 最近任务. A view-local
+    /// "session marker" was rejected: it would reset when the cover is
+    /// re-presented and old messages would reappear. Blocked while a
+    /// task is running or awaiting confirmation, so an in-flight run's
+    /// streamed reply / pending action is never orphaned.
+    private func requestNewConversation() {
+        inputFocused = false
+        if agent.isRunning {
+            hintText = "任务正在执行中，不能新建对话；可先暂停或取消任务。"
+            return
+        }
+        if agent.pendingAction != nil {
+            hintText = "有动作等待你确认，不能新建对话；请先确认或取消。"
+            return
+        }
+        if store.chatMessages.isEmpty && input.isEmpty {
+            hintText = "当前已是新对话。"
+            return
+        }
+        showNewConversationConfirm = true
+    }
+
+    private func startNewConversation() {
+        guard !agent.isRunning, agent.pendingAction == nil else { return }
+        inputFocused = false
+        input = ""
+        store.chatMessages.removeAll()
+        store.save()
+        hintText = "已新建对话。之前的任务记录仍可在「任务记录」查看。"
     }
 
     // MARK: Header (mascot + capsule + intro / current task)
@@ -420,13 +495,7 @@ struct AgentView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
-                        .background(Color(.secondarySystemBackground),
-                                    in: RoundedRectangle(cornerRadius: 16,
-                                                         style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 16,
-                                                  style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.06),
-                                          lineWidth: 0.75))
+                        .glassRounded(radius: 16)
                     }
                     .buttonStyle(.plain)
                     .accessibilityHint("填入输入框，不会直接发送。\(action.limitation)")
@@ -483,9 +552,7 @@ struct AgentView: View {
                                 .foregroundStyle(Color.secondary)
                         }
                         .padding(12)
-                        .background(Color(.secondarySystemBackground),
-                                    in: RoundedRectangle(cornerRadius: 14,
-                                                         style: .continuous))
+                        .glassRounded(radius: 14)
                     }
                     .buttonStyle(.plain)
                 }
@@ -632,10 +699,7 @@ struct AgentView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground),
-                    in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75))
+        .glassRounded(radius: 18)
     }
 
     private var confirmationBar: some View {
@@ -652,11 +716,20 @@ struct AgentView: View {
                     .lineLimit(2)
             }
             Spacer()
-            Button("取消") { agent.cancelPending() }
-                .buttonStyle(.bordered)
-            Button("确认") { agent.confirmPending() }
-                .buttonStyle(.borderedProminent)
-                .tint(Theme.accentDeep)
+            Button { agent.cancelPending() } label: {
+                Text("取消")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Color.primary)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .glassCapsule()
+            }
+            Button { agent.confirmPending() } label: {
+                Text("确认")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .glassCapsule(tint: Theme.accentDeep)
+            }
         }
         .padding(12)
         .glassRounded(radius: 16)
@@ -669,11 +742,12 @@ struct AgentView: View {
     /// row 2 gives attachment / microphone / dismiss-keyboard / send
     /// their own fixed 44pt slots, so the dismiss button can never
     /// squeeze against or cover mic/send (iPhone 13 report). The whole
-    /// composer sits in the page VStack above the custom tab bar, which
-    /// rides above the keyboard via safeAreaInset — the composer ends
-    /// up directly above the tab bar / keyboard, nothing overlaps, and
-    /// no keyboard safe area is ignored anywhere.
+    /// composer is a floating glass panel (Glass.swift) at the bottom
+    /// of the page VStack inside the full-screen cover — it ends up
+    /// directly above the keyboard / home indicator, nothing overlaps,
+    /// and no keyboard safe area is ignored anywhere.
     private var composer: some View {
+        GlassGroup(spacing: 8) {
         VStack(spacing: 6) {
             TextField("和 小轻 说点什么…", text: $input, axis: .vertical)
                 .lineLimit(1...4)
@@ -727,22 +801,30 @@ struct AgentView: View {
                     }
                     .accessibilityLabel(agent.isPaused ? "恢复任务" : "暂停任务")
                     Button { agent.cancelRunning() } label: {
-                        Image(systemName: "stop.fill")
-                            .foregroundStyle(Color.white)
-                            .frame(width: 44, height: 44)
-                            .background(Color.red, in: Circle())
+                        // Tinted glass: colour disc under the glass
+                        // circle so stop stays unmistakably red.
+                        ZStack {
+                            Circle().fill(Color.red)
+                            Image(systemName: "stop.fill")
+                                .foregroundStyle(Color.white)
+                        }
+                        .frame(width: 44, height: 44)
+                        .glassCircle()
                     }
                     .accessibilityLabel("停止任务")
                 } else {
                     Button { sendCurrentInput() } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.headline.bold())
-                            .foregroundStyle(Color.white)
-                            .frame(width: 44, height: 44)
-                            .background(input.trimmingCharacters(
-                                            in: .whitespaces).isEmpty
-                                        ? Color(.systemGray3)
-                                        : Theme.accentDeep, in: Circle())
+                        ZStack {
+                            Circle().fill(input.trimmingCharacters(
+                                              in: .whitespaces).isEmpty
+                                          ? Color(.systemGray3)
+                                          : Theme.accentDeep)
+                            Image(systemName: "arrow.up")
+                                .font(.headline.bold())
+                                .foregroundStyle(Color.white)
+                        }
+                        .frame(width: 44, height: 44)
+                        .glassCircle()
                     }
                     .disabled(input.trimmingCharacters(
                         in: .whitespaces).isEmpty)
@@ -750,9 +832,13 @@ struct AgentView: View {
                 }
             }
         }
-        .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 8)
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .top) { Divider() }
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 10)
+        // Floating glass panel via Glass.swift (iOS 26 glassEffect;
+        // material fallback inside the wrapper) — no direct
+        // ultraThinMaterial here.
+        .glassRounded(radius: 24)
+        }
+        .padding(.horizontal, 10).padding(.bottom, 8)
     }
 
     /// The one and only send path: explicit send-button tap (or return

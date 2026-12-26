@@ -6,11 +6,12 @@ import SwiftUI
 struct ProfileView: View {
     @EnvironmentObject var store: AppStore
     @EnvironmentObject var douyin: DouyinManager
-    @State private var tab = 0 // 0 作品 1 喜欢 2 收藏 3 历史 4 草稿
+    /// 0 作品 1 喜欢 2 收藏 3 历史 4 草稿. Kept in sync with
+    /// `store.profileSection` so the sidebar can deep-link a section.
+    @State private var tab = 0
     @State private var detailVideo: VideoItem?
     @State private var showSettings = false
     @State private var showToolbox = false
-    @State private var showMessages = false
     @State private var syncMessage = ""
 
     var works: [VideoItem] { store.videos.filter { $0.source == .douyin } }
@@ -87,26 +88,46 @@ struct ProfileView: View {
             .navigationTitle("我的")
             .ldPage()
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) { SidebarMenuButton() }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showSettings = true } label: {
                         Image(systemName: "gearshape.fill")
                     }
+                    .accessibilityLabel("设置")
                 }
             }
             .sheet(item: $detailVideo) { VideoDetailView(video: $0) }
             .sheet(isPresented: $showSettings) { SettingsView() }
             .sheet(isPresented: $showToolbox) { ToolboxView() }
-            .sheet(isPresented: $showMessages) { MessagesView() }
             .onAppear {
+                tab = Self.clampedSection(store.profileSection)
                 // CI screenshots: -initialSheet settings|messages|drafts
+                // (messages is tab 2 since v1.3.0, no longer a sheet)
                 switch AppStore.launchArgumentValue("-initialSheet") {
                 case "settings": showSettings = true
-                case "messages": showMessages = true
-                case "drafts": tab = 4
+                case "messages": store.selectedTab = 2
+                case "drafts":
+                    tab = 4
+                    store.profileSection = 4
                 default: break
                 }
             }
+            // Sidebar deep-links set profileSection while this page stays
+            // mounted; picker taps write back so both stay in sync.
+            .onChange(of: store.profileSection) { _, section in
+                let clamped = Self.clampedSection(section)
+                if tab != clamped { tab = clamped }
+            }
+            .onChange(of: tab) { _, section in
+                if store.profileSection != section {
+                    store.profileSection = section
+                }
+            }
         }
+    }
+
+    private static func clampedSection(_ section: Int) -> Int {
+        min(max(section, 0), 4)
     }
 
     private var emptyText: String {
@@ -143,8 +164,15 @@ struct ProfileView: View {
 
     private var statsRow: some View {
         HStack(spacing: 0) {
-            statItem(value: douyin.followingCount.map(String.init) ?? "未知", label: "关注")
-            statItem(value: douyin.fansCount.map(String.init) ?? "未知", label: "粉丝")
+            // 关注 / 粉丝 counts live on the 朋友 tab (v1.3.0).
+            Button { store.selectedTab = 1 } label: {
+                statItem(value: douyin.followingCount.map(String.init) ?? "未知", label: "关注")
+            }
+            .buttonStyle(.plain)
+            Button { store.selectedTab = 1 } label: {
+                statItem(value: douyin.fansCount.map(String.init) ?? "未知", label: "粉丝")
+            }
+            .buttonStyle(.plain)
             statItem(value: "\(works.count)", label: "作品")
             statItem(value: Format.compactNumber(works.reduce(0) { $0 + $1.likeCount }), label: "获赞")
         }
@@ -158,6 +186,7 @@ struct ProfileView: View {
             Text(label).font(.caption).foregroundStyle(LDTheme.textSecondary)
         }
         .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
     }
 
     private var actionRow: some View {
@@ -223,7 +252,7 @@ struct ProfileView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.ldSecondary)
-                Button { showMessages = true } label: {
+                Button { store.selectedTab = 2 } label: {
                     Label("消息中心", systemImage: "bell.fill")
                         .frame(maxWidth: .infinity)
                 }

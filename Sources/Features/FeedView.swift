@@ -20,8 +20,11 @@ struct FeedView: View {
     @State private var commentVideo: VideoItem?
     @State private var showPublish = false
     @State private var showAddLink = false
-    @State private var showMessages = false
     @State private var showChannelNote = false
+    /// Whether playback was running when a cover (sidebar / Agent /
+    /// search) opened, so closing it resumes only if it was playing —
+    /// a user-paused video stays paused.
+    @State private var resumeAfterOverlay = false
 
     var feedVideos: [VideoItem] {
         switch channel {
@@ -52,18 +55,24 @@ struct FeedView: View {
             }
             .sheet(isPresented: $showPublish) { PublishView() }
             .sheet(isPresented: $showAddLink) { AddLinkView() }
-            .sheet(isPresented: $showMessages) { MessagesView() }
             .alert("关于推荐流", isPresented: $showChannelNote) {
                 Button("知道了", role: .cancel) {}
             } message: {
                 Text("抖音官方开放平台未开放推荐流/同城流接口。轻抖首页只播放：抖音授权作品、你导入的本地视频、手动添加的直链，以及明确标注的示例源。绝不冒充官方推荐。")
             }
-            .onAppear { if store.selectedTab == 0 { loadCurrent() } }
+            .onAppear {
+                // Cold start may begin under the sidebar / Agent cover
+                // (-initialSidebar / -initialAgent): stay paused then.
+                if store.selectedTab == 0 && !overlayOpen { loadCurrent() }
+            }
             .onDisappear { player.pause() }
             .onChange(of: store.selectedTab) { _, tab in
                 // Pages stay mounted under the custom tab bar.
-                if tab == 0 { loadCurrent() } else { player.pause() }
+                if tab == 0 && !overlayOpen { loadCurrent() } else { player.pause() }
             }
+            .onChange(of: store.sidebarOpen) { _, open in overlayChanged(open: open) }
+            .onChange(of: store.showAgent) { _, open in overlayChanged(open: open) }
+            .onChange(of: store.showSearch) { _, open in overlayChanged(open: open) }
             .onChange(of: channel) { _, _ in
                 currentID = feedVideos.first?.id
                 loadCurrent()
@@ -98,9 +107,15 @@ struct FeedView: View {
         }
     }
 
+    /// Top chrome over the immersive video: sidebar menu (left, glass
+    /// circle), channel capsule （推荐 / 关注 / 本地）, search and the
+    /// publish entry. Infrequent actions （关于推荐流说明、添加直链） sit
+    /// in a smaller second row so the main row never crowds on narrow
+    /// phones. Messages live on tab 2 now, so there is no bell here.
     private var topBar: some View {
-        VStack {
-            HStack(spacing: 10) {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                SidebarMenuButton(onVideo: true)
                 GlassGroup {
                     HStack(spacing: 4) {
                         ForEach(FeedChannel.allCases, id: \.self) { ch in
@@ -118,27 +133,8 @@ struct FeedView: View {
                     .padding(4)
                     .glassCapsule()
                 }
-                Button { showChannelNote = true } label: {
-                    Image(systemName: "info.circle").foregroundStyle(LDTheme.textOnVideoSecondary)
-                        .frame(width: 36, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("关于推荐流")
-                Spacer()
-                Button { showMessages = true } label: {
-                    Image(systemName: "bell.fill")
-                        .foregroundStyle(LDTheme.textOnVideo)
-                        .frame(width: 44, height: 44).glassCircle()
-                        .overlay(alignment: .topTrailing) {
-                            if store.unreadCount > 0 {
-                                Circle().fill(LDTheme.accentPinkOnVideo).frame(width: 9, height: 9)
-                            }
-                        }
-                }
-                Button { showAddLink = true } label: {
-                    Image(systemName: "link")
-                        .foregroundStyle(LDTheme.textOnVideo)
-                        .frame(width: 44, height: 44).glassCircle()
-                }
+                Spacer(minLength: 0)
+                SearchEntryButton(onVideo: true)
                 Button { showPublish = true } label: {
                     Image(systemName: "plus")
                         .font(.headline).foregroundStyle(LDTheme.textOnVideo)
@@ -147,10 +143,25 @@ struct FeedView: View {
                 }
                 .accessibilityLabel("发布")
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 6)
+            HStack(spacing: 8) {
+                Spacer()
+                Button { showChannelNote = true } label: {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(LDTheme.textOnVideo)
+                        .frame(width: 36, height: 36).glassCircle()
+                }
+                .accessibilityLabel("关于推荐流")
+                Button { showAddLink = true } label: {
+                    Image(systemName: "link")
+                        .foregroundStyle(LDTheme.textOnVideo)
+                        .frame(width: 36, height: 36).glassCircle()
+                }
+                .accessibilityLabel("添加直链视频")
+            }
             Spacer()
         }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
     }
 
     private var emptyState: some View {
@@ -167,6 +178,23 @@ struct FeedView: View {
                 .buttonStyle(.ldPrimary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var overlayOpen: Bool {
+        store.sidebarOpen || store.showAgent || store.showSearch
+    }
+
+    /// Pause under the sidebar / Agent cover / search sheet; resume on
+    /// close only if it was playing (or never loaded, e.g. cold start
+    /// with -initialAgent 1) and the feed is the visible tab.
+    private func overlayChanged(open: Bool) {
+        if open {
+            resumeAfterOverlay = player.isPlaying
+            player.pause()
+        } else if store.selectedTab == 0 && !overlayOpen
+                    && (resumeAfterOverlay || player.currentVideoID.isEmpty) {
+            loadCurrent()
+        }
     }
 
     private func loadCurrent() {

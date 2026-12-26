@@ -1,5 +1,17 @@
 # 更新日志
 
+## v1.3.0
+
+导航重构（叠加 v1.2.1 视觉与真机修复，不回退）：
+
+- **底部四 Tab 改为 首页 / 朋友 / 消息 / 我的**：原「搜索」「Agent」不再占底部 Tab。搜索改为入口打开（`showSearch`），Agent「小轻」整合进消息页；`-initialTab` 语义随之更新（0 首页 / 1 朋友 / 2 消息 / 3 我的，越界回退首页）。
+- **朋友页**：新增朋友 Tab，聚合本地关注与已同步的关注/粉丝信息；抖音官方未开放的能力（如私信读写、他人主页抓取）仍如实标注，不伪造好友动态。
+- **侧边栏**：首页可打开侧边栏（`sidebarOpen`），集中账号与常用入口；CI 截图可用 `-initialSidebar 1` 直接打开核对。
+- **消息整合 Agent**：消息页新增小轻助手入口，入口状态文案绑定真实执行状态——未配置模型时明确显示「尚未配置模型」，已配置时显示真实状态胶囊文案（待机/思考/执行/等待确认等），不冒充就绪；点按打开助手（`showAgent`，CI 可用 `-initialAgent 1` 直接打开）。本地通知与私信草稿分区保留，草稿仍只保存在本地、从未声称已发送。
+- **原生 Liquid Glass 核查**：玻璃封装统一收在 `Sources/DesignSystem/Glass.swift`（`glassCapsule` / `glassCircle` / `glassRounded` / `GlassGroup`），iOS 26+ 走 Apple 官方 `.glassEffect` / `GlassEffectContainer`，iOS 17–25 回退系统材质 + 高光描边；各页只调用封装、不直接写 `glassEffect`。玻璃只用于控件/导航/胶囊/按钮/浮层，不作全屏背景。
+- **吉祥物素材说明**：未使用 Dots 原版素材，也未使用任何无授权素材；小轻仍为原创 SwiftUI 形状绘制（蓝色圆润吉祥物，状态随真实执行状态变化）。如需替换为位图/矢量素材，格式需求见 README「吉祥物素材」一节。
+- **测试与截图**：新增四 Tab 结构、消息页助手入口真实文案、导航浮层默认状态、玻璃封装可用性等单元测试，`-initialTab` 边界（0–3、越界/非数字/缺值回退）补全；CI 模拟器截图扩展为深色 home/friends/messages/sidebar/agent/profile/settings/drafts + 浅色 home-light/messages-light/agent-light/settings-light（键盘收起态，模拟器截图不冒充真机，失败不阻塞发布但逐张报告）。
+
 ## v1.2.1
 
 - 修复 v1.2.0 编译错误（MascotView 内 body 重复声明），视觉升级内容与 v1.2.0 相同；v1.2.0 Release 因构建失败无 IPA，由本版取代。

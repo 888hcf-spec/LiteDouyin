@@ -1,12 +1,35 @@
 import SwiftUI
 import UIKit
 
-/// Message center: local notifications (Agent tasks, sync events, system
-/// notices) and DM drafts are separate sections. Douyin DM read/write is
-/// not officially open — drafts stay local, are never sent by 轻抖, and must
-/// be pasted into the Douyin app by hand. Stated plainly, never faked.
+/// Truthful status text for the 小轻 assistant entry card on the
+/// Messages page. Pure function so it can be unit-tested directly:
+/// - No model configured: always says so (never fakes "online"), while
+///   still surfacing a real in-progress local run from the capsule text.
+/// - Model configured: the Agent page's real capsule text verbatim
+///   （待机中 / 正在思考 / 正在执行任务…), falling back to 待机中 when
+///   the capsule has nothing to say.
+enum AssistantEntryStatus {
+    static func text(isModelConfigured: Bool, capsuleText: String) -> String {
+        let capsule = capsuleText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isModelConfigured else {
+            if capsule.isEmpty || capsule == "尚未配置模型" || capsule == "待机中" {
+                return "尚未配置模型 · 本地工具可用"
+            }
+            return "尚未配置模型 · \(capsule)"
+        }
+        return capsule.isEmpty ? "待机中" : capsule
+    }
+}
+
+/// Message center (bottom tab 2): the 小轻 AI 助手 conversation entry
+/// card sits on top, then local notifications (Agent tasks, sync events,
+/// system notices) and DM drafts as separate sections. Douyin DM
+/// read/write is not officially open — drafts stay local, are never sent
+/// by 轻抖, and must be pasted into the Douyin app by hand. Stated
+/// plainly, never faked.
 struct MessagesView: View {
     @EnvironmentObject var store: AppStore
+    @EnvironmentObject var agent: AgentEngine
     @Environment(\.dismiss) var dismiss
     @Environment(\.openURL) var openURL
     @State private var dmText = ""
@@ -56,9 +79,108 @@ struct MessagesView: View {
         !dmText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    // MARK: - 小轻 AI 助手入口（真实状态，不伪造在线）
+
+    /// Same real-state input the Agent page capsule uses, so the entry
+    /// card and the Agent page can never disagree.
+    private var assistantCapsuleInput: AgentStatusCapsule.Input {
+        AgentStatusCapsule.Input(
+            phase: agent.capsulePhase,
+            isModelConfigured: agent.isModelConfigured,
+            isRunning: agent.isRunning,
+            isPaused: agent.isPaused,
+            hasPendingAction: agent.pendingAction != nil,
+            currentStepTitle: agent.currentStepTitle,
+            usedLocalTemplate: agent.lastRunUsedLocalTemplate,
+            usedModel: agent.lastRunUsedModel)
+    }
+
+    private var assistantStatusText: String {
+        AssistantEntryStatus.text(
+            isModelConfigured: agent.isModelConfigured,
+            capsuleText: AgentStatusCapsule.text(for: assistantCapsuleInput))
+    }
+
+    private var assistantDotColor: Color {
+        switch AgentStatusCapsule.tone(for: assistantCapsuleInput) {
+        case .neutral: return LDTheme.textSecondary
+        case .active: return LDTheme.accentCyan
+        case .waiting, .degraded: return LDTheme.warning
+        case .success: return LDTheme.success
+        case .failure: return Color.red
+        }
+    }
+
+    /// Most recent conversation / task summary, whichever is newer.
+    /// Verbatim from stored records; "暂无对话" when there is neither.
+    private var assistantSummaryText: String {
+        let message = store.chatMessages.last(where: { $0.role != .system })
+            ?? store.chatMessages.last
+        let task = store.agentTasks.last
+        switch (message, task) {
+        case let (message?, task?) where task.createdAt > message.createdAt:
+            return "任务：\(task.prompt)（\(task.status.label)）"
+        case let (message?, _):
+            let who = message.role == .user ? "你" : "小轻"
+            return "\(who)：\(message.text)"
+        case let (nil, task?):
+            return "任务：\(task.prompt)（\(task.status.label)）"
+        case (nil, nil):
+            return "暂无对话"
+        }
+    }
+
+    private var assistantEntrySection: some View {
+        Section {
+            Button {
+                focusedField = nil
+                store.showAgent = true
+            } label: {
+                HStack(spacing: 12) {
+                    // Original blue mascot, small avatar size; its pose
+                    // mirrors the agent's real execution state.
+                    MascotView(state: agent.state, size: 52,
+                               isPaused: agent.isPaused)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("小轻 AI 助手")
+                            .font(.headline)
+                            .foregroundStyle(LDTheme.textPrimary)
+                        HStack(spacing: 6) {
+                            Circle().fill(assistantDotColor)
+                                .frame(width: 7, height: 7)
+                            Text(assistantStatusText)
+                                .font(.caption)
+                                .foregroundStyle(LDTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Text(assistantSummaryText)
+                            .font(.caption)
+                            .foregroundStyle(LDTheme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.bold())
+                        .foregroundStyle(LDTheme.textSecondary)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .glassRounded(radius: 20)
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+            .listRowBackground(Color.clear)
+            .listRowSeparator(.hidden)
+            .accessibilityLabel("小轻 AI 助手，\(assistantStatusText)，\(assistantSummaryText)")
+            .accessibilityHint("打开小轻对话")
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                assistantEntrySection
                 notificationsSection
                 draftsSection
                 newDraftSection
@@ -67,6 +189,20 @@ struct MessagesView: View {
             .ldListPage()
             .navigationTitle("消息")
             .toolbar {
+                // Sidebar menu on the leading side; the title stays
+                // centred and unobstructed.
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        focusedField = nil
+                        store.sidebarOpen = true
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.headline)
+                            .frame(width: 36, height: 36)
+                            .glassCircle()
+                    }
+                    .accessibilityLabel("打开侧边菜单")
+                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
@@ -79,7 +215,11 @@ struct MessagesView: View {
             .safeAreaInset(edge: .bottom) { saveBar }
             .overlay(alignment: .bottom) { toastView }
             .animation(.easeInOut(duration: 0.25), value: toastMessage)
-            .onAppear { store.markAllNotificationsRead() }
+            .onAppear {
+                store.markAllNotificationsRead()
+                agent.refreshModelStatusText()
+            }
+            .onDisappear { focusedField = nil }
         }
         .ldPage()
     }
@@ -230,12 +370,13 @@ struct MessagesView: View {
         }
         .buttonStyle(.ldPrimary)
         .disabled(!canSaveDraft)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(LDTheme.background)
-        .overlay(alignment: .top) {
-            Rectangle().fill(LDTheme.separator).frame(height: 0.5)
-        }
+        // Floating glass panel (Glass.swift: iOS 26 glassEffect,
+        // material fallback below) instead of a solid bar.
+        .glassRounded(radius: 20)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
     }
 
     @ViewBuilder
@@ -243,10 +384,10 @@ struct MessagesView: View {
         if !toastMessage.isEmpty {
             Label(toastMessage, systemImage: "checkmark.circle.fill")
                 .font(.subheadline.bold())
-                .foregroundStyle(LDTheme.toastText)
+                .foregroundStyle(LDTheme.textPrimary)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(LDTheme.toastBackground, in: Capsule())
-                .padding(.bottom, 76)
+                .glassCapsule()
+                .padding(.bottom, 84)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }

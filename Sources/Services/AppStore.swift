@@ -25,16 +25,46 @@ final class AppStore: ObservableObject {
     @Published var accountNamespace: String = "guest"
     @Published var modelConfigs: [ModelConfig] = ModelConfig.defaults()
     @Published var selectedModelID: String = ""
+    /// Bottom tab index (v1.3.0): 0 首页 / 1 朋友 / 2 消息 / 3 我的.
+    /// Search and the Agent are no longer tabs — they present over the
+    /// current page via `showSearch` / `showAgent` below.
     @Published var selectedTab: Int = AppStore.initialTabFromLaunchArguments()
+    /// Left sidebar drawer (RootView overlay). CI/debug launch override:
+    /// `-initialSidebar 1` starts with the drawer open.
+    @Published var sidebarOpen: Bool =
+        AppStore.initialFlagFromLaunchArguments("-initialSidebar")
+    /// Agent full-screen cover presented by RootView. The Messages page
+    /// (and sidebar / toolbox) open it by setting this to true; AgentView's
+    /// own back button closes it. CI/debug: `-initialAgent 1`.
+    @Published var showAgent: Bool =
+        AppStore.initialFlagFromLaunchArguments("-initialAgent")
+    /// Search sheet presented by RootView (Feed / Friends search buttons).
+    @Published var showSearch: Bool = false
+    /// Profile （我的） section: 0 作品 / 1 喜欢 / 2 收藏 / 3 历史 / 4 草稿.
+    /// The sidebar sets this before switching to tab 3; ProfileView keeps
+    /// its local picker in sync both ways.
+    @Published var profileSection: Int = 0
 
     /// CI screenshot support: `simctl launch <id> -initialTab 2` opens that
-    /// tab. Absent/invalid values fall back to 首页 (0). No effect in normal use.
+    /// tab (0 首页 / 1 朋友 / 2 消息 / 3 我的）. Absent/invalid values fall
+    /// back to 首页 (0). No effect in normal use.
     nonisolated static func initialTabFromLaunchArguments(
         _ arguments: [String] = ProcessInfo.processInfo.arguments) -> Int {
         guard let index = arguments.firstIndex(of: "-initialTab"),
               index + 1 < arguments.count,
               let tab = Int(arguments[index + 1]), (0...3).contains(tab) else { return 0 }
         return tab
+    }
+
+    /// CI screenshot support for boolean launch flags, e.g.
+    /// `-initialSidebar 1` / `-initialAgent 1`. Only "1"/"true" count as
+    /// on; absent or anything else is off. No effect in normal use.
+    nonisolated static func initialFlagFromLaunchArguments(
+        _ name: String,
+        _ arguments: [String] = ProcessInfo.processInfo.arguments) -> Bool {
+        guard let index = arguments.firstIndex(of: name),
+              index + 1 < arguments.count else { return false }
+        return arguments[index + 1] == "1" || arguments[index + 1] == "true"
     }
 
     nonisolated static func launchArgumentValue(
