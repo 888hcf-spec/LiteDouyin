@@ -2,9 +2,9 @@
 
 原生 SwiftUI 的第三方短视频客户端 + AI Agent。无广告、无广告 SDK，iPhone 优先、iPad 自适应，iOS 17+，iOS 26+ 使用 Apple 官方 Liquid Glass API（`.glassEffect` / `GlassEffectContainer`），低版本回退系统材质。
 
-当前源码版本为 **v1.3.0**（`project.yml` 的 `MARKETING_VERSION`，build 8）；是否已发布以 GitHub 上的 `v1.3.0` tag 与 Releases 为准，未打 tag 前不要把源码版本当作已发布版本，真机验证状态以实际测试记录为准。
+当前源码版本为 **v1.3.1**（`project.yml` 的 `MARKETING_VERSION`，build 9）；是否已发布以 GitHub 上的 `v1.3.1` tag 与 Releases 为准，未打 tag 前不要把源码版本当作已发布版本，真机验证状态以实际测试记录为准。
 
-> 设计预览（非真机截图）见 Release 附件 `preview.png`，由仓库内 `make_icon.py` 程序化生成；App Icon 同为原创程序化绘制（纯黑底 + 透明 Liquid Glass 原创音符，仅用于桌面图标）。CI 另附模拟器多页截图（深色 home/friends/messages/sidebar/agent/profile/settings/drafts + 浅色 home-light/messages-light/agent-light/settings-light）artifact（tag 发布时附到 Release），模拟器截图同样不等于真机验证。
+> 设计预览（非真机截图）见 Release 附件 `preview.png`，由仓库内 `tools/render_icon.swift`（Swift + Core Graphics 原生绘制）生成；App Icon 为原创手绘贝塞尔音符轮廓 + 多层玻璃折射/高光/色散绘制（纯黑底 + 透明 Liquid Glass 质感音符，仅用于桌面图标；`make_icon.py` 为旧版参考实现，不再参与构建）。CI 另附模拟器多页截图（深色 home/friends/messages/sidebar/agent/profile/settings/drafts + 浅色 home-light/messages-light/agent-light/settings-light）artifact（tag 发布时附到 Release），模拟器截图同样不等于真机验证。
 
 ## 导航结构（v1.3.0）
 
@@ -81,7 +81,7 @@ GitHub Actions（`.github/workflows/build-ipa.yml`）：
 本地构建（需 Mac + Xcode 26）：
 
 ```bash
-pip install pillow && python3 make_icon.py
+swift tools/render_icon.swift
 brew install xcodegen && xcodegen generate
 open LiteDouyin.xcodeproj
 ```
