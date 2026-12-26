@@ -320,13 +320,40 @@ jobs:
           shoot() {
             name="$1"; shift
             xcrun simctl terminate "$SIM_UDID" com.litedouyin.app >/dev/null 2>&1 || true
-            xcrun simctl launch "$SIM_UDID" com.litedouyin.app "$@" >/dev/null
-            sleep 4
-            if xcrun simctl io "$SIM_UDID" screenshot "build/screenshots/$name.png"; then
-              echo "screenshot ok: $name.png"
-            else
-              echo "::warning::截图失败：$name.png（不阻塞发布）"
+            sleep 1
+            # Launch can race the previous termination; retry instead of
+            # silently screenshotting the launch screen (v1.2.1 agent-light
+            # was a blank white launch frame: no tab bar, 73 KB vs ~300 KB).
+            launched=0
+            for attempt in 1 2 3; do
+              if xcrun simctl launch "$SIM_UDID" com.litedouyin.app "$@"; then
+                launched=1; break
+              fi
+              echo "launch retry $attempt: $name"
+              sleep 2
+            done
+            if [ "$launched" -ne 1 ]; then
+              echo "::warning::启动失败，跳过截图：$name.png（不阻塞发布）"
+              return
             fi
+            # Wait for first frame + layout, then verify the shot is not a
+            # near-blank launch frame by file size; re-shoot if it is.
+            sleep 6
+            for attempt in 1 2 3; do
+              if ! xcrun simctl io "$SIM_UDID" screenshot "build/screenshots/$name.png"; then
+                echo "::warning::截图失败：$name.png（不阻塞发布）"
+                return
+              fi
+              size="$(stat -f%z "build/screenshots/$name.png")"
+              echo "screenshot $name.png attempt $attempt size=$size"
+              if [ "$size" -ge 150000 ]; then
+                echo "screenshot ok: $name.png"
+                return
+              fi
+              echo "screenshot looks blank (launch frame?), waiting and retrying: $name"
+              sleep 4
+            done
+            echo "::warning::截图疑似空白（多次重试仍 <150KB）：$name.png，请人工检查（不阻塞发布）"
           }
           shoot home -initialTab 0 -appearance dark
           shoot agent -initialTab 2 -appearance dark
