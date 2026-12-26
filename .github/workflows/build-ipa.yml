@@ -328,11 +328,14 @@ jobs:
               echo "::warning::截图失败：$name.png（不阻塞发布）"
             fi
           }
-          shoot home -initialTab 0
-          shoot agent -initialTab 2
-          shoot profile -initialTab 3
-          shoot settings -initialTab 3 -initialSheet settings
-          shoot drafts -initialTab 3 -initialSheet drafts
+          shoot home -initialTab 0 -appearance dark
+          shoot agent -initialTab 2 -appearance dark
+          shoot profile -initialTab 3 -appearance dark
+          shoot settings -initialTab 3 -initialSheet settings -appearance dark
+          shoot drafts -initialTab 3 -initialSheet drafts -appearance dark
+          shoot home-light -initialTab 0 -appearance light
+          shoot agent-light -initialTab 2 -appearance light
+          shoot settings-light -initialTab 3 -initialSheet settings -appearance light
           ls -lh build/screenshots/
 
       - name: Upload IPA artifact
