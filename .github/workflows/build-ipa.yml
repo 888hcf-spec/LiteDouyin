@@ -283,9 +283,11 @@ jobs:
           PY
 
       # 截图只作视觉核对：失败不阻塞构建与发布（continue-on-error），
-      # 但会在日志里逐张报告。-initialTab/-initialSheet 是 App 内置的
-      # CI 启动参数（见 AppStore/ProfileView），键盘保持收起态。
-      - name: Simulator screenshots (home/agent/profile/settings/drafts)
+      # 但会在日志里逐张报告。-initialTab/-initialSheet/-initialSidebar/
+      # -initialAgent 是 App 内置的 CI 启动参数（见 AppStore/ProfileView），
+      # 键盘保持收起态。v1.3.0 四 Tab：0 首页 / 1 朋友 / 2 消息 / 3 我的；
+      # sidebar = 首页 + 侧边栏，agent = 消息页打开小轻助手。
+      - name: Simulator screenshots (home/friends/messages/sidebar/agent/profile/settings/drafts + light)
         id: shots
         continue-on-error: true
         env:
@@ -356,12 +358,16 @@ jobs:
             echo "::warning::截图疑似空白（多次重试仍 <150KB）：$name.png，请人工检查（不阻塞发布）"
           }
           shoot home -initialTab 0 -appearance dark
-          shoot agent -initialTab 2 -appearance dark
+          shoot friends -initialTab 1 -appearance dark
+          shoot messages -initialTab 2 -appearance dark
+          shoot sidebar -initialTab 0 -initialSidebar 1 -appearance dark
+          shoot agent -initialTab 2 -initialAgent 1 -appearance dark
           shoot profile -initialTab 3 -appearance dark
           shoot settings -initialTab 3 -initialSheet settings -appearance dark
           shoot drafts -initialTab 3 -initialSheet drafts -appearance dark
           shoot home-light -initialTab 0 -appearance light
-          shoot agent-light -initialTab 2 -appearance light
+          shoot messages-light -initialTab 2 -appearance light
+          shoot agent-light -initialTab 2 -initialAgent 1 -appearance light
           shoot settings-light -initialTab 3 -initialSheet settings -appearance light
           ls -lh build/screenshots/
 
@@ -431,6 +437,9 @@ jobs:
             fi
           done
           ASSETS=("$IPA_PATH" "$SHA_PATH" "INSTALL.md")
+          # 递归收集全部 *.png：preview.png 与 screenshots artifact 里的
+          # home/friends/messages/sidebar/agent/profile/settings/drafts 及
+          # *-light 新截图名都会自动带上，无需逐个登记。
           shopt -s nullglob
           for image in $(find release-assets -type f -name "*.png" | sort); do
             ASSETS+=("$image")
@@ -442,7 +451,7 @@ jobs:
             echo "轻抖 LiteDouyin ${TAG}（未签名 IPA，需用全能签等工具个人签名后安装；未经 Apple 官方签名）"
             echo ""
             echo "安装说明见附件 INSTALL.md；功能与官方接口能力边界见仓库 README、docs/CAPABILITY_MATRIX.md 与 docs/SECURITY.md。"
-            echo "附件 home/agent/profile/settings/drafts.png（如有）为 CI 模拟器截图（键盘收起态）；preview.png 为程序化设计预览，均不是真机截图。"
+            echo "附件 home/friends/messages/sidebar/agent/profile/settings/drafts.png 与 home-light/messages-light/agent-light/settings-light.png（如有）为 CI 模拟器截图（键盘收起态）；preview.png 为程序化设计预览，均不是真机截图。"
             echo ""
             echo "构建 commit：${GITHUB_SHA}"
             echo ""
